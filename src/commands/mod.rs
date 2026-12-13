@@ -1,18 +1,11 @@
 pub mod check;
 pub mod install;
-pub mod keymap;
 pub mod maintenance;
 pub mod shader;
-pub mod tests;
-pub mod usvfs;
 
 pub use check::{CheckAnomaly, CheckMd5};
-pub use install::{AnomalyInstall, FullInstall, GammaSetup};
-pub use keymap::{KeymapLayout, SwitchKeymap};
-pub use maintenance::{estimate_reclaimable, SpaceEstimate};
+pub use install::{AnomalyInstall, FullInstall};
 pub use shader::{PurgeShaderCache, RemoveReshade};
-pub use tests::TestModMaker;
-pub use usvfs::Usvfs;
 
 use crate::config::{expand_path, AppConfig};
 use crate::error::{LauncherError, Result};

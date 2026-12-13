@@ -1,8 +1,9 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod archive;
 mod commands;
 mod config;
 mod detect;
-mod diagnostics;
 mod error;
 mod fsutil;
 mod hash;
@@ -15,6 +16,7 @@ mod runner;
 mod staging;
 mod steam_identity;
 mod tray;
+mod ui;
 mod userltx;
 
 use commands::{
@@ -22,6 +24,7 @@ use commands::{
     RemoveReshade,
 };
 use config::AppConfig;
+
 use error::{LauncherError, Result};
 use report::{LogLevel, Reporter, TaskEvent};
 use std::process::ExitCode;
@@ -46,9 +49,16 @@ COMMANDS:
 Settings are read from the active config.toml.";
 
 fn main() -> ExitCode {
-    let command = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "help".to_string());
+    let mut arguments = std::env::args().skip(1);
+    let Some(command) = arguments.next() else {
+        return match ui::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    };
 
     if matches!(command.as_str(), "help" | "-h" | "--help") {
         println!("{USAGE}");
@@ -65,6 +75,12 @@ fn main() -> ExitCode {
 }
 
 fn run(command: &str) -> Result<()> {
+    if instances::load_index().active_entry().is_none() {
+        return Err(LauncherError::Other(
+            "no instance is configured yet. Create one in the UI first.".to_string(),
+        ));
+    }
+
     let config = AppConfig::load();
     let args = CommandArgs::from_config(&config);
 

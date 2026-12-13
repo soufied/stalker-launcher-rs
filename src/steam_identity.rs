@@ -137,7 +137,44 @@ fn scan_proc_for_steam() -> SteamProcessScanResult {
     result
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn scan_proc_for_steam() -> SteamProcessScanResult {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut result = SteamProcessScanResult::default();
+    let output = match std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq steam.exe", "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            result.proc_read_error = Some(error.to_string());
+            return result;
+        }
+    };
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let fields: Vec<&str> = line
+            .split("\",\"")
+            .map(|field| field.trim_matches('"'))
+            .collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        result.scanned_process_count += 1;
+        if fields[0].eq_ignore_ascii_case("steam.exe") {
+            if let Ok(pid) = fields[1].parse::<u32>() {
+                result.found = true;
+                result.matched_pids.push((pid, fields[0].to_string()));
+            }
+        }
+    }
+    result
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 fn scan_proc_for_steam() -> SteamProcessScanResult {
     SteamProcessScanResult::default()
 }
@@ -146,12 +183,12 @@ pub fn is_steam_running_now_verbose(reporter: &Reporter) -> bool {
     let result = scan_proc_for_steam();
     if let Some(error) = &result.proc_read_error {
         reporter.warn(format!(
-            "  [steam-detect] could not read /proc to scan for a native Steam process: {error}"
+            "  [steam-detect] could not read the process list to scan for a native Steam process: {error}"
         ));
         return false;
     }
     reporter.info(format!(
-        "  [steam-detect] scanned {} process entries under /proc",
+        "  [steam-detect] scanned {} process entries",
         result.scanned_process_count
     ));
     if result.matched_pids.is_empty() {
@@ -174,6 +211,29 @@ pub fn is_steam_running_now_verbose(reporter: &Reporter) -> bool {
         }
     }
     result.found
+}
+
+#[cfg(windows)]
+pub fn detect_steam_install_path() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find(|line| line.contains("SteamPath"))
+        .and_then(|line| line.split("REG_SZ").nth(1))
+        .map(|value| PathBuf::from(value.trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+#[cfg(not(windows))]
+pub fn detect_steam_install_path() -> Option<PathBuf> {
+    None
 }
 
 pub fn spacewar_identity_env_vars(nickname: &str) -> Vec<(String, String)> {
@@ -611,7 +671,55 @@ fn resolve_mo2_dir(config: &AppConfig) -> Option<PathBuf> {
     config.expanded_gamma_dir()
 }
 
+fn sync_windows(config: &AppConfig, reporter: &Reporter) -> Result<IdentitySyncReport> {
+    let mut report = IdentitySyncReport::default();
+    let game_dir = resolve_game_dir(config).ok_or_else(|| {
+        LauncherError::SteamIdentity(
+            "no Anomaly directory is configured, cannot sync Steam identity".to_string(),
+        )
+    })?;
+    let mo2_dir = resolve_mo2_dir(config);
+    let nickname = effective_nickname(config);
+
+    reporter.info(format!(
+        "[+] Syncing Steam Spacewar identity as \"{nickname}\""
+    ));
+    reporter.info(format!(
+        "  [identity] game directory: {}",
+        game_dir.display()
+    ));
+
+    let executable_dirs = crate::runner::resolved_executable_directories(config);
+    write_steam_appid(
+        &game_dir,
+        mo2_dir.as_deref(),
+        &executable_dirs,
+        &mut report,
+        reporter,
+    )?;
+    sync_user_ltx(
+        &game_dir,
+        mo2_dir.as_deref(),
+        &nickname,
+        &mut report,
+        reporter,
+    )?;
+
+    for warning in &report.warnings {
+        reporter.warn(format!("  ! {warning}"));
+    }
+    reporter.info(format!(
+        "[*] Steam identity sync complete: {} appid file(s), {} user.ltx file(s)",
+        report.steam_appid_written.len(),
+        report.user_ltx_updated.len()
+    ));
+    Ok(report)
+}
+
 pub fn sync_all(config: &AppConfig, reporter: &Reporter) -> Result<IdentitySyncReport> {
+    if cfg!(windows) {
+        return sync_windows(config, reporter);
+    }
     let mut report = IdentitySyncReport::default();
     let game_dir = resolve_game_dir(config).ok_or_else(|| {
         LauncherError::SteamIdentity(

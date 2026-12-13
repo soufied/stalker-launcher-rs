@@ -20,11 +20,7 @@ pub enum InstanceKind {
 }
 
 impl InstanceKind {
-    pub const ALL: [InstanceKind; 3] = [
-        InstanceKind::Gamma,
-        InstanceKind::Anomaly,
-        InstanceKind::Custom,
-    ];
+    pub const ALL: [InstanceKind; 3] = [InstanceKind::Anomaly, InstanceKind::Gamma, InstanceKind::Custom];
 
     pub fn label(&self) -> &'static str {
         match self {
@@ -41,6 +37,8 @@ pub struct InstanceEntry {
     pub name: String,
     #[serde(default)]
     pub kind: InstanceKind,
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,17 +52,23 @@ pub struct InstanceIndex {
 
 impl InstanceIndex {
     fn legacy(root: &Path) -> Self {
-        let kind = std::fs::read_to_string(root.join(CONFIG_FILE_NAME))
+        let config = std::fs::read_to_string(root.join(CONFIG_FILE_NAME))
             .ok()
-            .and_then(|data| toml::from_str::<AppConfig>(&data).ok())
-            .map(|config| {
-                if config.gamma_path.is_some() {
-                    InstanceKind::Gamma
-                } else {
-                    InstanceKind::Anomaly
-                }
-            })
-            .unwrap_or_default();
+            .and_then(|data| toml::from_str::<AppConfig>(&data).ok());
+
+        let Some(config) = config else {
+            return Self {
+                active: String::new(),
+                storage_dir: None,
+                entries: Vec::new(),
+            };
+        };
+
+        let kind = if config.gamma_path.is_some() {
+            InstanceKind::Gamma
+        } else {
+            InstanceKind::Anomaly
+        };
 
         Self {
             active: DEFAULT_INSTANCE_ID.to_string(),
@@ -73,15 +77,18 @@ impl InstanceIndex {
                 id: DEFAULT_INSTANCE_ID.to_string(),
                 name: kind.label().to_string(),
                 kind,
+                base: None,
             }],
         }
     }
 
     fn normalize(&mut self) {
         if !self.entries.iter().any(|entry| entry.id == self.active) {
-            if let Some(first) = self.entries.first() {
-                self.active = first.id.clone();
-            }
+            self.active = self
+                .entries
+                .first()
+                .map(|entry| entry.id.clone())
+                .unwrap_or_default();
         }
     }
 
@@ -110,12 +117,14 @@ impl InstanceIndex {
             id: id.clone(),
             name: name.trim().to_string(),
             kind,
+            base: None,
         });
         id
     }
 
     pub fn remove(&mut self, id: &str) {
         self.entries.retain(|entry| entry.id != id);
+        self.normalize();
     }
 
     pub fn name_taken(&self, name: &str, except: Option<&str>) -> bool {
@@ -145,9 +154,6 @@ fn index_path(root: &Path) -> PathBuf {
 fn read_index(root: &Path) -> Option<InstanceIndex> {
     let data = std::fs::read_to_string(index_path(root)).ok()?;
     let mut index: InstanceIndex = toml::from_str(&data).ok()?;
-    if index.entries.is_empty() {
-        return None;
-    }
     index.normalize();
     Some(index)
 }
