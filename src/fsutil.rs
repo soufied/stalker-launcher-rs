@@ -4,7 +4,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-pub const DIRECTORY_MODE: u32 = 0o755;
 pub const FILE_MODE: u32 = 0o644;
 pub const EXECUTABLE_MODE: u32 = 0o755;
 
@@ -160,14 +159,6 @@ pub fn directory_size(path: &Path) -> u64 {
         .filter_map(|entry| entry.metadata().ok())
         .map(|metadata| metadata.len())
         .sum()
-}
-
-pub fn entry_size(path: &Path) -> u64 {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => directory_size(path),
-        Ok(metadata) => metadata.len(),
-        Err(_) => 0,
-    }
 }
 
 pub fn remove_path(path: &Path) -> Result<u64> {

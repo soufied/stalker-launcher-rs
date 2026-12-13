@@ -143,10 +143,6 @@ impl Reporter {
         });
     }
 
-    pub fn job_finished(&self, success: bool) {
-        let _ = self.tx.send(TaskEvent::JobFinished { success });
-    }
-
     pub fn process_state_changed(&self, label: Option<String>) {
         let _ = self.tx.send(TaskEvent::ProcessStateChanged(label));
     }

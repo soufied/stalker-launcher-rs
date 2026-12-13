@@ -11,7 +11,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-const GUIDE_URL: &str = "https://github.com/DravenusRex/stalker-gamma-linux-guide";
 const ANOMALY_NAME: &str = "base-1.5.3";
 const ANOMALY_URL: &str = "https://www.moddb.com/downloads/start/277404";
 const ANOMALY_INFO_URL: &str =
@@ -103,9 +102,118 @@ impl AnomalyInstall {
     }
 }
 
+fn mo2_present(gamma_dir: &Path) -> bool {
+    if gamma_dir.join("ModOrganizer.exe").is_file() {
+        return true;
+    }
+    walkdir::WalkDir::new(gamma_dir)
+        .max_depth(2)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| {
+            entry.file_type().is_file()
+                && entry.file_name().to_str() == Some("ModOrganizer.exe")
+        })
+}
+
+pub fn check_gamma(args: &CommandArgs, reporter: &Reporter) -> Result<()> {
+    let gamma_dir = args.gamma_dir()?;
+    let anomaly_dir = args.anomaly_dir()?;
+    let grok_dir = args.grok_installer_dir()?.join(MODPACK_DIR_NAME);
+
+    let checks = [
+        ("Anomaly game files (bin)", anomaly_dir.join("bin").is_dir()),
+        ("G.A.M.M.A. folder", gamma_dir.is_dir()),
+        ("Mod Organizer 2", mo2_present(&gamma_dir)),
+        ("mods folder", gamma_dir.join("mods").is_dir()),
+        ("G.A.M.M.A. profile", gamma_dir.join("profiles").is_dir()),
+        ("G.A.M.M.A. modpack files", grok_dir.is_dir()),
+    ];
+
+    let mut missing = 0usize;
+    for (name, ok) in checks {
+        if ok {
+            reporter.info(format!("[OK] {name}"));
+        } else {
+            reporter.warn(format!("[MISSING] {name}"));
+            missing += 1;
+        }
+    }
+
+    if missing == 0 {
+        reporter.info("[+] G.A.M.M.A. looks complete");
+        Ok(())
+    } else {
+        Err(crate::error::LauncherError::Other(format!(
+            "{missing} item(s) missing, run Install GAMMA"
+        )))
+    }
+}
+
+pub async fn install_custom_mo2(args: &CommandArgs, reporter: &Reporter) -> Result<()> {
+    let anomaly = args.anomaly_dir()?;
+    let parent = anomaly.parent().unwrap_or(anomaly.as_path());
+    GammaSetup::install_mo2_into(args, &parent.join("Mod Organizer 2"), reporter).await
+}
+
+fn git_resource_done(to: &Path, url: &str) -> bool {
+    let name: String = url
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    to.join(format!(".git-resource-{name}")).is_file()
+}
+
+fn discard_download_dir(dl_dir: &Path, reporter: &Reporter) -> Result<()> {
+    if dl_dir.is_symlink() {
+        fs::remove_file(dl_dir)?;
+    } else if dl_dir.is_dir() {
+        fs::remove_dir_all(dl_dir)?;
+    } else {
+        return Ok(());
+    }
+    reporter.info("[+] Removed the downloads folder to free space");
+    Ok(())
+}
+
 pub struct GammaSetup;
 
 impl GammaSetup {
+    pub async fn install_mo2_into(
+        args: &CommandArgs,
+        target: &Path,
+        reporter: &Reporter,
+    ) -> Result<()> {
+        if mo2_present(target) {
+            reporter.info("[=] Mod Organizer 2 is already installed");
+            return Ok(());
+        }
+
+        let cache_dir = args.cache_path.clone();
+        if let Some(cache) = &cache_dir {
+            fs::create_dir_all(cache)?;
+        }
+        fs::create_dir_all(target)?;
+
+        reporter.info(format!("[+] Installing Mod Organizer 2 into {}", target.display()));
+        Self::install_mod_organizer(&args.mo_version, cache_dir.as_deref(), target, reporter)
+            .await?;
+
+        if !mo2_present(target) {
+            return Err(crate::error::LauncherError::Other(format!(
+                "Mod Organizer 2 was extracted but ModOrganizer.exe is missing in {}",
+                target.display()
+            )));
+        }
+        reporter.info("[+] Mod Organizer 2 is installed");
+        Ok(())
+    }
+
+    pub async fn install_mo2_only(args: &CommandArgs, reporter: &Reporter) -> Result<()> {
+        let gamma_dir = args.gamma_dir()?;
+        Self::install_mo2_into(args, &gamma_dir, reporter).await
+    }
+
     async fn install_mod_organizer(
         version: &str,
         cache_dir: Option<&Path>,
@@ -140,7 +248,7 @@ impl GammaSetup {
         }
 
         reporter.info("[+] Installing base setup for GAMMA");
-        if args.install_mod_organizer {
+        if args.install_mod_organizer || !mo2_present(&gamma_dir) {
             Self::install_mod_organizer(
                 &args.mo_version,
                 cache_dir.as_deref(),
@@ -246,6 +354,11 @@ impl FullInstall {
             anomaly_dir,
         )?;
 
+        let _ = fs::remove_dir_all(anomaly_dir.join("appdata").join("shaders_cache"));
+        for dll in ["dxgi.dll", "d3d9.dll"] {
+            let _ = fs::remove_file(anomaly_dir.join("bin").join(dll));
+        }
+
         if preserve_user_config {
             if saved_config.is_file() {
                 fs::copy(&saved_config, &user_config)?;
@@ -327,6 +440,9 @@ impl FullInstall {
             entry.download(dl_dir, true, reporter).await?;
             reporter.info(format!("    Installing {title}"));
             entry.install(mod_dir, reporter)?;
+            if entry.discard_archive() {
+                reporter.info("    Removed the downloaded archive to free space");
+            }
             installed += 1;
         }
 
@@ -344,19 +460,29 @@ impl FullInstall {
     ) -> Result<()> {
         reporter.info("[+] Installing Git Resources");
 
-        let mut resource = git_resource(LARGE_FILES_URL, false);
-        resource
-            .base_mut()
-            .download(dl_dir, false, reporter)
-            .await?;
-        resource.install(mod_dir, reporter)?;
+        let gunslinger_dir = mod_dir.join(GUNSLINGER_MOD_DIR);
 
-        let mut resource = git_resource(GUNSLINGER_URL, true);
-        resource
-            .base_mut()
-            .download(dl_dir, false, reporter)
-            .await?;
-        resource.install(&mod_dir.join(GUNSLINGER_MOD_DIR), reporter)?;
+        if git_resource_done(mod_dir, LARGE_FILES_URL) {
+            reporter.info("[=] G.A.M.M.A. large files already installed, skipping");
+        } else {
+            let mut resource = git_resource(LARGE_FILES_URL, false);
+            resource
+                .base_mut()
+                .download(dl_dir, false, reporter)
+                .await?;
+            resource.install(mod_dir, reporter)?;
+        }
+
+        if git_resource_done(&gunslinger_dir, GUNSLINGER_URL) {
+            reporter.info("[=] Gunslinger mod already installed, skipping");
+        } else {
+            let mut resource = git_resource(GUNSLINGER_URL, true);
+            resource
+                .base_mut()
+                .download(dl_dir, false, reporter)
+                .await?;
+            resource.install(&gunslinger_dir, reporter)?;
+        }
 
         Ok(())
     }
@@ -411,6 +537,8 @@ impl FullInstall {
 
         if !(mod_dir.is_dir() && grok_mod_dir.is_dir()) {
             GammaSetup::run(args, reporter).await?;
+        } else if !mo2_present(&gamma_dir) {
+            GammaSetup::install_mo2_only(args, reporter).await?;
         }
 
         if args.update_definition {
@@ -451,8 +579,8 @@ impl FullInstall {
         Self::install_modorganizer_profile(&gamma_dir, reporter)?;
         Self::copy_gamma_modpack(&grok_mod_dir, &mod_dir, reporter)?;
 
+        discard_download_dir(&dl_dir, reporter)?;
         reporter.info("[+] Setup ended... Enjoy your journey in the Zone o/");
-        reporter.info(format!("[*] Linux setup guide: {GUIDE_URL}"));
         Ok(())
     }
 }

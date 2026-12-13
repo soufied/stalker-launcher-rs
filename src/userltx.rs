@@ -31,45 +31,6 @@ impl BindTable {
         }
     }
 
-    pub fn to_azerty_layout(&mut self) {
-        for (_, v) in self.entries.iter_mut() {
-            if let Some(mapped) = azerty_map(v) {
-                *v = mapped.to_string();
-            }
-        }
-    }
-
-    pub fn to_dvorak_layout(&mut self) {
-        for (_, v) in self.entries.iter_mut() {
-            if let Some(mapped) = dvorak_map(v) {
-                *v = mapped.to_string();
-            }
-        }
-    }
-}
-
-fn azerty_map(key: &str) -> Option<&'static str> {
-    match key {
-        "kW" => Some("kZ"),
-        "kA" => Some("kQ"),
-        "kQ" => Some("kA"),
-        "kM" => Some("kCOMMA"),
-        _ => None,
-    }
-}
-
-fn dvorak_map(key: &str) -> Option<&'static str> {
-    match key {
-        "kW" => Some("kCOMMA"),
-        "kS" => Some("kO"),
-        "kD" => Some("kE"),
-        "kQ" => Some("kAPOSTROPHE"),
-        "kE" => Some("kPERIOD"),
-        "kU" => Some("kF"),
-        "kF" => Some("kU"),
-        "kR" => Some("kP"),
-        _ => None,
-    }
 }
 
 #[derive(Debug, Clone)]

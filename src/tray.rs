@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy)]
 pub enum TrayCommand {
     RestoreWindow,
+    HideWindow,
     LaunchGame,
     KillAll,
     QuitKeepRunning,
@@ -30,31 +31,9 @@ mod linux {
             "STALKER Launcher".to_string()
         }
 
-        fn icon_name(&self) -> String {
-            "applications-games".to_string()
-        }
-
-        fn icon_pixmap(&self) -> Vec<Icon> {
-            Vec::new()
-        }
-
-        fn tool_tip(&self) -> ToolTip {
-            let description = if self.active_process_count > 0 {
-                format!("{} Zone process(es) active", self.active_process_count)
-            } else {
-                "No Zone process active".to_string()
-            };
-
-            ToolTip {
-                title: "STALKER Launcher".to_string(),
-                description,
-                icon_name: String::new(),
-                icon_pixmap: Vec::new(),
-            }
-        }
-
         fn menu(&self) -> Vec<MenuItem<Self>> {
             let open_commands = self.commands.clone();
+            let hide_commands = self.commands.clone();
             let launch_commands = self.commands.clone();
             let kill_commands = self.commands.clone();
             let quit_keep_commands = self.commands.clone();
@@ -65,6 +44,14 @@ mod linux {
                     label: "Open Launcher".to_string(),
                     activate: Box::new(move |_| {
                         let _ = open_commands.send(TrayCommand::RestoreWindow);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Hide Launcher".to_string(),
+                    activate: Box::new(move |_| {
+                        let _ = hide_commands.send(TrayCommand::HideWindow);
                     }),
                     ..Default::default()
                 }
@@ -150,13 +137,14 @@ mod native {
 
     pub fn spawn(commands: Sender<TrayCommand>) -> Result<TrayHandle, String> {
         let open = MenuItem::new("Open Launcher", true, None);
+        let hide = MenuItem::new("Hide Launcher", true, None);
         let launch = MenuItem::new("Launch Game", true, None);
         let kill = MenuItem::new("Kill S.T.A.L.K.E.R. & MO2 (0 active)", false, None);
         let quit_keep = MenuItem::new("Quit Launcher (Keep Game Running)", true, None);
         let quit_all = MenuItem::new("Quit Everything", true, None);
 
         let menu = Menu::new();
-        for item in [&open, &launch] {
+        for item in [&open, &hide, &launch] {
             menu.append(item).map_err(|error| error.to_string())?;
         }
         menu.append(&kill).map_err(|error| error.to_string())?;
@@ -166,6 +154,7 @@ mod native {
         menu.append(&quit_all).map_err(|error| error.to_string())?;
 
         let open_id: MenuId = open.id().clone();
+        let hide_id: MenuId = hide.id().clone();
         let launch_id: MenuId = launch.id().clone();
         let kill_id: MenuId = kill.id().clone();
         let quit_keep_id: MenuId = quit_keep.id().clone();
@@ -182,6 +171,8 @@ mod native {
             while let Ok(event) = MenuEvent::receiver().recv() {
                 let command = if event.id == open_id {
                     TrayCommand::RestoreWindow
+                } else if event.id == hide_id {
+                    TrayCommand::HideWindow
                 } else if event.id == launch_id {
                     TrayCommand::LaunchGame
                 } else if event.id == kill_id {

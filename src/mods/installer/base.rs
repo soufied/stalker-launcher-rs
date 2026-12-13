@@ -62,8 +62,9 @@ impl BaseInstaller {
         self.require_downloader("extract()")?.extract(to)
     }
 
-    pub fn install(&self, to: &Path, _reporter: &Reporter) -> Result<()> {
-        self.extract(to)
+    pub fn install(&self, to: &Path, reporter: &Reporter) -> Result<()> {
+        self.require_downloader("extract()")?
+            .extract_reporting(to, reporter)
     }
 
     pub fn archive(&self) -> Result<PathBuf> {

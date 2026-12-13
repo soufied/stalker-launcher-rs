@@ -48,6 +48,15 @@ impl GitResourceInstaller {
     }
 
     pub fn install(&self, to: &Path, reporter: &Reporter) -> Result<()> {
+        let marker = git_marker(to, &self.base.info().url);
+        if marker.is_file() {
+            reporter.info(format!(
+                "[=] Git resource already installed, skipping: {}",
+                self.base.info().url
+            ));
+            return Ok(());
+        }
+
         reporter.info(format!(
             "[+] Installing Git Resource mod: {}",
             self.base.info().url
@@ -57,7 +66,7 @@ impl GitResourceInstaller {
         let staged = tempfile::Builder::new()
             .prefix("gamma-launcher-modinstall-")
             .tempdir()?;
-        self.base.extract(staged.path())?;
+        self.base.install(staged.path(), reporter)?;
 
         let sources = if self.find_gamedata {
             Self::gamedata_iterator(staged.path())
@@ -72,7 +81,16 @@ impl GitResourceInstaller {
             };
             copy_tree(&source, &to.join(name))?;
         }
+        fs::write(&marker, self.base.info().url.as_bytes())?;
 
         Ok(())
     }
+}
+
+fn git_marker(to: &Path, url: &str) -> PathBuf {
+    let name: String = url
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    to.join(format!(".git-resource-{name}"))
 }

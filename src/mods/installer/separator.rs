@@ -21,7 +21,6 @@ pub struct SeparatorInstaller {
 }
 
 impl SeparatorInstaller {
-    #[cfg(test)]
     pub fn base(&self) -> &BaseInstaller {
         &self.base
     }

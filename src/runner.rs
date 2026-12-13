@@ -57,12 +57,6 @@ impl ControlState {
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        matches!(
-            self,
-            ControlState::Running | ControlState::Paused | ControlState::Cancelling
-        )
-    }
 }
 
 #[derive(Debug)]
@@ -117,10 +111,6 @@ impl JobControl {
             return ControlState::Paused;
         }
         ControlState::Running
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
     }
 
     pub fn pause(&self) {
@@ -202,10 +192,6 @@ impl JobControl {
         }
         self.checkpoint_async().await
     }
-}
-
-pub fn new_job_control() -> JobHandle {
-    JobControl::idle()
 }
 
 fn normalized_wine_body(path: &Path) -> String {

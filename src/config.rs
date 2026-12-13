@@ -67,7 +67,7 @@ fn default_umu_enabled() -> bool {
 }
 
 fn default_cache_path() -> Option<PathBuf> {
-    Some(std::env::temp_dir())
+    None
 }
 
 fn default_proxy_port() -> u16 {
@@ -185,13 +185,6 @@ impl RunnerSettings {
         }
     }
 
-    pub fn reset_dll_overrides(&mut self) {
-        self.wine_dll_overrides = default_dll_overrides();
-    }
-
-    pub fn reset_dxvk_config(&mut self) {
-        self.dxvk_config = default_dxvk_config();
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,16 +271,6 @@ impl CloseAction {
         }
     }
 
-    pub fn description(&self) -> &'static str {
-        match self {
-            CloseAction::Exit => {
-                "Closing the window terminates the launcher immediately and cleanly. Recommended on KDE Plasma 6 / Wayland to avoid ghost taskbar entries."
-            }
-            CloseAction::MinimizeToTray => {
-                "Closing the window hides the launcher to the system tray instead of quitting it. Any game or MO2 process already running keeps running."
-            }
-        }
-    }
 }
 
 fn default_close_action() -> CloseAction {
@@ -339,9 +322,6 @@ pub struct GraphicsSettings {
 }
 
 impl GraphicsSettings {
-    pub fn reset_dll_overrides(&mut self) {
-        self.dll_overrides = default_xray_dll_overrides();
-    }
 }
 
 impl Default for GraphicsSettings {
@@ -387,7 +367,7 @@ pub struct AppConfig {
     pub purge_unused_downloads: bool,
     #[serde(default = "default_true")]
     pub update_download_cache: bool,
-    #[serde(default = "default_false")]
+    #[serde(default = "default_true")]
     pub install_mod_organizer: bool,
     #[serde(default = "default_mo_version")]
     pub mo_version: String,
@@ -442,9 +422,6 @@ impl Default for ProxyConfig {
 }
 
 impl ProxyConfig {
-    pub fn effective_threshold(&self) -> usize {
-        self.socks5_retry_threshold.max(1)
-    }
 }
 
 fn default_repository() -> String {
@@ -470,7 +447,7 @@ impl Default for AppConfig {
             anomaly_purge_cache: true,
             purge_unused_downloads: true,
             update_download_cache: true,
-            install_mod_organizer: false,
+            install_mod_organizer: true,
             mo_version: default_mo_version(),
             usvfs_final_path: None,
             force_recheck: false,

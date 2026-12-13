@@ -29,6 +29,17 @@ impl ModEntry {
         }
     }
 
+    pub fn discard_archive(&self) -> bool {
+        let base = match self {
+            ModEntry::Separator(installer) => installer.base(),
+            ModEntry::Default(installer) => installer.base(),
+        };
+        match base.archive() {
+            Ok(archive) if archive.is_file() => std::fs::remove_file(&archive).is_ok(),
+            _ => false,
+        }
+    }
+
     pub fn info(&self) -> &ModInfo {
         match self {
             ModEntry::Separator(installer) => installer.info(),

@@ -1,19 +1,33 @@
+use crate::commands::install::{check_gamma, install_custom_mo2, GammaSetup};
+use crate::commands::maintenance::{ini_value, merge_ini, windows_path};
 use crate::commands::{AnomalyInstall, CheckAnomaly, CommandArgs, FullInstall};
-use crate::config::{expand_path, AppConfig, ProxyConfig, SpacewarSettings, TraySettings};
+use crate::fsutil;
+use crate::config::{expand_path, AppConfig, ProxyConfig, SpacewarSettings, TraySettings, MODS_DIR_NAME};
 use serde::{Deserialize, Serialize};
 use crate::instances::{self, InstanceEntry, InstanceIndex, InstanceKind};
-use crate::report::{DownloadProgress, Reporter, TaskEvent};
+use crate::report::{DownloadProgress, LogLevel, Reporter, TaskEvent};
+use std::collections::VecDeque;
+use crate::runner::{JobControl, JobHandle};
 use crate::tray::{TrayCommand, TrayHandle};
 use eframe::egui::{self, Align2, Color32, FontId, Sense, Stroke, Vec2};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
+use std::io::Write;
 use std::time::Duration;
+use futures_util::StreamExt;
 
 const CARD_SIZE: Vec2 = Vec2::new(160.0, 140.0);
 const SIDEBAR_WIDTH: f32 = 220.0;
-const LOG_CAPACITY: usize = 1000;
+const LOG_CAPACITY: usize = 20_000;
+const ACCENT: Color32 = Color32::from_rgb(196, 164, 84);
+const ACCENT_DIM: Color32 = Color32::from_rgb(92, 80, 46);
+const TEXT: Color32 = Color32::from_rgb(222, 220, 200);
+const INFO_TEXT: Color32 = Color32::from_rgb(150, 166, 180);
+const WARN: Color32 = Color32::from_rgb(230, 176, 64);
+const ERROR: Color32 = Color32::from_rgb(226, 88, 82);
+const EVENTS_PER_FRAME: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -27,6 +41,9 @@ enum View {
 enum JobKind {
     InstallAnomaly,
     InstallGamma,
+    InstallMo2,
+    InstallCustomMo2,
+    CheckGamma,
     CheckAnomaly,
 }
 
@@ -35,6 +52,9 @@ impl JobKind {
         match self {
             JobKind::InstallAnomaly => "Install Anomaly",
             JobKind::InstallGamma => "Install GAMMA",
+            JobKind::InstallMo2 => "Install MO2",
+            JobKind::InstallCustomMo2 => "Install MO2 (custom build)",
+            JobKind::CheckGamma => "Check GAMMA",
             JobKind::CheckAnomaly => "Check Anomaly",
         }
     }
@@ -54,39 +74,138 @@ struct Preset {
     kind: InstanceKind,
     name: &'static str,
     derived: bool,
+    deadair: bool,
 }
 
-const PRESETS: [Preset; 4] = [
+const PRESETS: [Preset; 5] = [
     Preset {
-        label: "Anomaly",
+        label: "Anomaly (Clean)",
         kind: InstanceKind::Anomaly,
         name: "Anomaly",
         derived: false,
+        deadair: false,
     },
     Preset {
-        label: "GAMMA",
-        kind: InstanceKind::Gamma,
-        name: "GAMMA",
-        derived: false,
-    },
-    Preset {
-        label: "Custom build",
+        label: "Anomaly (MO2)",
         kind: InstanceKind::Custom,
         name: "",
         derived: false,
+        deadair: false,
     },
     Preset {
-        label: "GAMMA Ray-Link",
+        label: "Anomaly (GAMMA)",
+        kind: InstanceKind::Gamma,
+        name: "GAMMA",
+        derived: false,
+        deadair: false,
+    },
+    Preset {
+        label: "Anomaly (GAMMA Ray-Link)",
         kind: InstanceKind::Gamma,
         name: "GAMMA Ray-Link",
         derived: true,
+        deadair: false,
+    },
+    Preset {
+        label: "Dead Air (MO2)",
+        kind: InstanceKind::Custom,
+        name: "Dead Air",
+        derived: false,
+        deadair: true,
     },
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Severity {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Severity {
+    fn tag(self) -> &'static str {
+        match self {
+            Severity::Info => "INFO ",
+            Severity::Warn => "WARN ",
+            Severity::Error => "ERROR",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            Severity::Info => INFO_TEXT,
+            Severity::Warn => WARN,
+            Severity::Error => ERROR,
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Severity::Error => 2,
+            Severity::Warn => 1,
+            Severity::Info => 0,
+        }
+    }
+}
+
+struct LogLine {
+    severity: Severity,
+    text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogSort {
+    OldestFirst,
+    NewestFirst,
+    ErrorsFirst,
+}
+
+impl LogSort {
+    fn label(self) -> &'static str {
+        match self {
+            LogSort::OldestFirst => "Oldest first",
+            LogSort::NewestFirst => "Newest first",
+            LogSort::ErrorsFirst => "Errors first",
+        }
+    }
+}
+
+struct LogFilter {
+    show_info: bool,
+    show_warn: bool,
+    show_error: bool,
+    sort: LogSort,
+    search: String,
+}
+
+impl Default for LogFilter {
+    fn default() -> Self {
+        Self {
+            show_info: true,
+            show_warn: true,
+            show_error: true,
+            sort: LogSort::OldestFirst,
+            search: String::new(),
+        }
+    }
+}
+
+enum LaunchEvent {
+    Log(Severity, String),
+    Spawned {
+        instance_id: String,
+        label: String,
+        child: std::process::Child,
+        prefix: Option<PathBuf>,
+    },
+    Failed(String),
+}
 
 struct RunningJob {
     label: String,
     handle: JoinHandle<()>,
     events: Receiver<TaskEvent>,
+    control: JobHandle,
 }
 
 struct TrackedProcess {
@@ -123,44 +242,26 @@ struct TweakSettings {
     extra_env: String,
 }
 
-#[derive(Serialize, Deserialize)]
-fn default_engine_url() -> String {
-    "https://github.com/stormie-labs/RayLink-Engine/releases/download/b73/AnomalyCoopDX11AVX.exe"
-        .to_string()
-}
-
-fn default_coop_url() -> String {
-    "https://github.com/stormie-labs/RayLink-Coop/releases/download/b73/anomaly-coop-0.73.0.zip"
-        .to_string()
+fn default_hard_links() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RayLinkSettings {
-    #[serde(default = "default_engine_url")]
-    engine_url: String,
-    #[serde(default = "default_coop_url")]
-    coop_url: String,
     #[serde(default = "default_hard_links")]
     hard_links: bool,
-}
-
-fn default_hard_links() -> bool {
-    true
 }
 
 impl Default for RayLinkSettings {
     fn default() -> Self {
         Self {
-            engine_url: default_engine_url(),
-            coop_url: default_coop_url(),
             hard_links: default_hard_links(),
         }
     }
 }
 
+const RAYLINK_COOP_REPO: &str = "stormie-labs/RayLink-Coop";
 const STAND_EXE: &str = "AnomalyCoopDX11AVX.exe";
-const LINKED_DIRS: [&str; 3] = ["bin", "gamedata", "db"];
-
 #[derive(Serialize, Deserialize)]
 struct GlobalSettings {
     #[serde(default = "default_dark_mode")]
@@ -216,12 +317,74 @@ fn save_global(settings: &GlobalSettings) -> Result<(), String> {
     std::fs::write(&path, data).map_err(|error| error.to_string())
 }
 
-fn visuals_for(dark: bool) -> egui::Visuals {
-    if dark {
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let mut visuals = if dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
+    };
+
+    if dark {
+        let base = Color32::from_rgb(18, 20, 18);
+        let panel = Color32::from_rgb(24, 27, 23);
+        let raised = Color32::from_rgb(36, 40, 34);
+        let hover = Color32::from_rgb(50, 56, 46);
+        let pressed = Color32::from_rgb(66, 72, 58);
+        let edge = Color32::from_rgb(58, 64, 52);
+
+        visuals.panel_fill = panel;
+        visuals.window_fill = panel;
+        visuals.window_stroke = Stroke::new(1.0, ACCENT_DIM);
+        visuals.extreme_bg_color = base;
+        visuals.faint_bg_color = raised;
+        visuals.hyperlink_color = ACCENT;
+        visuals.warn_fg_color = WARN;
+        visuals.error_fg_color = ERROR;
+        visuals.selection.bg_fill = Color32::from_rgb(92, 78, 36);
+        visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+
+        visuals.widgets.noninteractive.bg_fill = panel;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, raised);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+
+        visuals.widgets.inactive.bg_fill = raised;
+        visuals.widgets.inactive.weak_bg_fill = raised;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, edge);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+
+        visuals.widgets.hovered.bg_fill = hover;
+        visuals.widgets.hovered.weak_bg_fill = hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, TEXT);
+
+        visuals.widgets.active.bg_fill = pressed;
+        visuals.widgets.active.weak_bg_fill = pressed;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT);
+
+        visuals.widgets.open.bg_fill = hover;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_DIM);
     }
+
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        style.spacing.button_padding = Vec2::new(14.0, 7.0);
+        style.spacing.window_margin = egui::Margin::same(14.0);
+        style.visuals.window_rounding = egui::Rounding::same(12.0);
+        style.visuals.menu_rounding = egui::Rounding::same(10.0);
+        style.visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
+        style.visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
+        style.visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
+        style.visuals.widgets.active.rounding = egui::Rounding::same(8.0);
+        style.visuals.widgets.open.rounding = egui::Rounding::same(8.0);
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, FontId::proportional(24.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(15.0));
+    });
 }
 
 #[derive(Default)]
@@ -258,6 +421,7 @@ pub struct LauncherApp {
     running: Option<RunningJob>,
     progress: JobProgress,
     processes: Vec<TrackedProcess>,
+    launches: Vec<mpsc::Receiver<LaunchEvent>>,
     global: GlobalSettings,
     settings_tab: SettingsTab,
     tray: Option<TrayHandle>,
@@ -267,14 +431,43 @@ pub struct LauncherApp {
     quitting: bool,
     steam_path_text: String,
     detected_steam: Option<PathBuf>,
-    logs: Vec<String>,
+    logs: VecDeque<LogLine>,
+    log_filter: LogFilter,
 }
 
-fn push_log(logs: &mut Vec<String>, message: impl Into<String>) {
-    if logs.len() >= LOG_CAPACITY {
-        logs.remove(0);
+fn severity_of(level: LogLevel) -> Severity {
+    match level {
+        LogLevel::Info => Severity::Info,
+        LogLevel::Warn => Severity::Warn,
+        LogLevel::Error => Severity::Error,
     }
-    logs.push(message.into());
+}
+
+fn classify(text: &str) -> Severity {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[!]") {
+        Severity::Error
+    } else if trimmed.starts_with("[-]") || trimmed.starts_with("[?]") || trimmed.starts_with('!') {
+        Severity::Warn
+    } else {
+        Severity::Info
+    }
+}
+
+fn push_entry(logs: &mut VecDeque<LogLine>, severity: Severity, text: impl Into<String>) {
+    if logs.len() >= LOG_CAPACITY {
+        logs.pop_front();
+    }
+    logs.push_back(LogLine {
+        severity,
+        text: text.into(),
+    });
+}
+
+fn push_log(logs: &mut VecDeque<LogLine>, message: impl Into<String>) {
+    let text = message.into();
+    let severity = classify(&text);
+    push_entry(logs, severity, text);
 }
 
 fn optional_path(text: &str) -> Option<PathBuf> {
@@ -421,7 +614,7 @@ impl LauncherApp {
             view: View::Instances,
             create_open: false,
             new_name: String::new(),
-            new_preset: 1,
+            new_preset: 2,
             new_base: None,
             stand_ready: false,
             create_error: None,
@@ -432,6 +625,7 @@ impl LauncherApp {
             running: None,
             progress: JobProgress::default(),
             processes: Vec::new(),
+            launches: Vec::new(),
             steam_path_text: path_text(&global.steam.custom_steam_path),
             detected_steam: crate::steam_identity::detect_steam_install_path(),
             global,
@@ -441,7 +635,8 @@ impl LauncherApp {
             window_visible,
             tray_count: 0,
             quitting: false,
-            logs: Vec::new(),
+            logs: VecDeque::new(),
+            log_filter: LogFilter::default(),
         }
     }
 
@@ -474,6 +669,7 @@ impl LauncherApp {
         config.runner.mo2_executable = base.runner.mo2_executable;
         config.runner.launcher_executable = base.runner.launcher_executable;
         config.runner.game_executable = base.runner.game_executable;
+        pin_stand_runner(&mut config, id);
         config
     }
 
@@ -519,7 +715,13 @@ impl LauncherApp {
         config
     }
 
-    fn create_with(&mut self, name: &str, kind: InstanceKind, base: Option<String>) -> Result<(), String> {
+    fn create_with(
+        &mut self,
+        name: &str,
+        kind: InstanceKind,
+        base: Option<String>,
+        deadair: bool,
+    ) -> Result<(), String> {
         let name = name.trim().to_string();
         if name.is_empty() {
             return Err("Enter a name for the instance.".to_string());
@@ -531,11 +733,15 @@ impl LauncherApp {
         let id = self.index.add(&name, kind);
         if let Some(entry) = self.index.find_mut(&id) {
             entry.base = base;
+            entry.deadair = deadair;
         }
         self.index.active = id.clone();
         instances::save_index(&self.index).map_err(|error| error.to_string())?;
 
-        let defaults = self.index.find(&id).map(kind_defaults).unwrap_or_default();
+        let mut defaults = self.index.find(&id).map(kind_defaults).unwrap_or_default();
+        if deadair {
+            defaults.anomaly_path = Some(deadair_game_dir(&id));
+        }
         self.write_config(&id, &defaults)?;
         self.log(format!("[+] created instance '{name}'"));
         Ok(())
@@ -599,7 +805,8 @@ impl LauncherApp {
         let Some(id) = self.detail_id.clone() else {
             return;
         };
-        let config = self.apply_form(self.load_config(&id));
+        let mut config = self.apply_form(self.load_config(&id));
+        pin_stand_runner(&mut config, &id);
         match self.write_config(&id, &config) {
             Ok(()) => self.log("[+] settings saved"),
             Err(error) => self.log(format!("[!] could not save settings: {error}")),
@@ -620,75 +827,64 @@ impl LauncherApp {
     }
 
     fn spawn_target(&mut self, id: &str, config: AppConfig, target: LaunchTarget) {
-        let (exe, game_id, label, args): (Option<PathBuf>, &str, &str, Vec<String>) = match target {
-            LaunchTarget::Mo2 => (
-                config.runner.mo2_executable.clone(),
-                "stalker-anomaly-mo2",
-                "Mod Organizer 2",
-                Vec::new(),
-            ),
-            LaunchTarget::AnomalyLauncher => (
-                config.runner.launcher_executable.clone(),
-                "stalker-anomaly-launcher",
-                "Anomaly Launcher",
-                Vec::new(),
-            ),
-            LaunchTarget::Game => (
-                config.runner.game_executable.clone(),
-                "stalker-anomaly",
-                "Anomaly (DX11)",
-                Vec::new(),
-            ),
-            LaunchTarget::Stand => (
-                stand_dir_for(&config, id).map(|dir| dir.join(STAND_EXE)),
-                "raylink-coop",
-                "RayLink co-op",
-                Vec::new(),
-            ),
-            LaunchTarget::ModdedGame => (
-                config.runner.mo2_executable.clone(),
-                "stalker-anomaly-mo2",
-                "Modded game (MO2)",
-                vec![format!(
-                    "moshortcut://:{}",
-                    config.runner.effective_mo2_shortcut_title()
-                )],
-            ),
-        };
+        let name = self
+            .index
+            .find(id)
+            .map(|entry| entry.name.clone())
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel::<LaunchEvent>();
+        let id = id.to_string();
+        thread::spawn(move || run_launch(config, id, name, target, tx));
+        self.launches.push(rx);
+    }
 
-        let Some(exe) = exe else {
-            self.log(format!("[!] {label}: executable path is not set"));
-            return;
-        };
-
-        let prefix = if cfg!(windows) {
-            None
-        } else {
-            config.runner.wine_prefix.as_ref().map(|path| expand_path(path))
-        };
-
-        for message in steam_preflight(&config) {
-            push_log(&mut self.logs, message);
-        }
-        let mut command = build_command(&config, &exe, game_id, &args);
-        match command.spawn() {
-            Ok(child) => {
-                let pid = child.id();
-                let instance_name = self
-                    .index
-                    .find(id)
-                    .map(|entry| entry.name.clone())
-                    .unwrap_or_default();
-                self.processes.push(TrackedProcess {
-                    instance_id: id.to_string(),
-                    label: format!("{instance_name}: {label}"),
-                    pid,
-                    child,
-                    prefix,
-                });
-                self.log(format!("[+] launched {label} (pid {pid})"));
+    fn poll_launches(&mut self, ctx: &egui::Context) {
+        let mut index = 0;
+        while index < self.launches.len() {
+            let mut finished = false;
+            loop {
+                match self.launches[index].try_recv() {
+                    Ok(LaunchEvent::Log(severity, text)) => {
+                        push_entry(&mut self.logs, severity, text)
+                    }
+                    Ok(LaunchEvent::Spawned {
+                        instance_id,
+                        label,
+                        child,
+                        prefix,
+                    }) => {
+                        let pid = child.id();
+                        push_entry(
+                            &mut self.logs,
+                            Severity::Info,
+                            format!("[+] launched {label} (pid {pid})"),
+                        );
+                        self.processes.push(TrackedProcess {
+                            instance_id,
+                            label,
+                            pid,
+                            child,
+                            prefix,
+                        });
+                    }
+                    Ok(LaunchEvent::Failed(text)) => {
+                        push_entry(&mut self.logs, Severity::Error, format!("[!] {text}"))
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
             }
-            Err(error) => self.log(format!("[!] could not launch {label}: {error}")),
+            if finished {
+                self.launches.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        if !self.launches.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -719,6 +915,11 @@ impl LauncherApp {
         }
     }
 
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
     fn show_window(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -736,6 +937,7 @@ impl LauncherApp {
     fn handle_tray(&mut self, command: TrayCommand, ctx: &egui::Context) {
         match command {
             TrayCommand::RestoreWindow => self.show_window(ctx),
+            TrayCommand::HideWindow => self.hide_window(ctx),
             TrayCommand::LaunchGame => {
                 let active = self.index.active.clone();
                 if active.is_empty() {
@@ -844,7 +1046,9 @@ impl LauncherApp {
 
     fn stand_is_ready(&self, id: &str) -> bool {
         let config = self.resolve_base(id, self.load_config(id));
-        stand_dir_for(&config, id).is_some_and(|dir| dir.join(STAND_EXE).is_file())
+        stand_dir_for(&config, id).is_some_and(|dir| {
+            dir.join("ModOrganizer.exe").is_file() && dir.join("bin").join(STAND_EXE).is_file()
+        })
     }
 
     fn start_stand_build(&mut self) {
@@ -858,9 +1062,9 @@ impl LauncherApp {
 
         let config = self.resolve_base(&id, self.apply_form(self.load_config(&id)));
         let Some(base_root) = config
-            .gamma_path
+            .anomaly_path
             .clone()
-            .or_else(|| config.anomaly_path.clone())
+            .or_else(|| config.gamma_path.clone())
             .map(|path| expand_path(&path))
         else {
             self.log("[!] the base instance has no game folder");
@@ -874,14 +1078,24 @@ impl LauncherApp {
         let plan = StandPlan {
             base_root,
             stand_dir,
-            engine_url: self.global.raylink.engine_url.trim().to_string(),
-            coop_url: self.global.raylink.coop_url.trim().to_string(),
             hard_links: self.global.raylink.hard_links,
+            mods_source: config
+                .gamma_path
+                .as_ref()
+                .map(|gamma| expand_path(gamma).join("mods"))
+                .filter(|path| path.is_dir()),
+            mo2_source: config
+                .gamma_path
+                .as_deref()
+                .map(expand_path)
+                .filter(|path| path.is_dir()),
         };
 
         let (tx, rx) = mpsc::channel::<TaskEvent>();
+        let control = JobControl::running();
+        let thread_control = control.clone();
         let handle = thread::spawn(move || {
-            let reporter = Reporter::detached(tx);
+            let reporter = Reporter::new(tx, thread_control);
             if let Err(error) = build_stand(&plan, &reporter) {
                 reporter.error(format!("[!] stand build failed: {error}"));
             }
@@ -894,6 +1108,53 @@ impl LauncherApp {
             label,
             handle,
             events: rx,
+            control,
+        });
+    }
+
+    fn start_deadair_install(&mut self) {
+        if self.running.is_some() {
+            self.log("[!] another job is already running");
+            return;
+        }
+        let Some(id) = self.detail_id.clone() else {
+            return;
+        };
+
+        let config = self.with_global(self.apply_form(self.load_config(&id)));
+        let Some(game_dir) = config.anomaly_path.clone().map(|path| expand_path(&path)) else {
+            self.log("[!] Dead Air has no game folder set");
+            return;
+        };
+        let cache_dir = instances::data_root()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("downloads")
+            .join("deadair");
+
+        let plan = DeadAirPlan {
+            config,
+            cache_dir,
+            game_dir,
+        };
+
+        let (tx, rx) = mpsc::channel::<TaskEvent>();
+        let control = JobControl::running();
+        let thread_control = control.clone();
+        let handle = thread::spawn(move || {
+            let reporter = Reporter::new(tx, thread_control);
+            if let Err(error) = install_dead_air(&plan, &reporter) {
+                reporter.error(format!("[!] Dead Air install failed: {error}"));
+            }
+        });
+
+        let label = "Install Dead Air".to_string();
+        self.log(format!("[+] started: {label}"));
+        self.progress = JobProgress::default();
+        self.running = Some(RunningJob {
+            label,
+            handle,
+            events: rx,
+            control,
         });
     }
 
@@ -908,10 +1169,13 @@ impl LauncherApp {
 
         let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
         let args = CommandArgs::from_config(&config);
+        let thread_config = config.clone();
         let (tx, rx) = mpsc::channel::<TaskEvent>();
+        let control = JobControl::running();
+        let thread_control = control.clone();
 
         let handle = thread::spawn(move || {
-            let reporter = Reporter::detached(tx);
+            let reporter = Reporter::new(tx, thread_control);
             let runtime = match tokio::runtime::Runtime::new() {
                 Ok(runtime) => runtime,
                 Err(error) => {
@@ -922,7 +1186,20 @@ impl LauncherApp {
 
             let outcome = match job {
                 JobKind::InstallAnomaly => runtime.block_on(AnomalyInstall::run(&args, &reporter)),
-                JobKind::InstallGamma => runtime.block_on(FullInstall::run(&args, &reporter)),
+                JobKind::InstallGamma => runtime
+                    .block_on(FullInstall::run(&args, &reporter))
+                    .and_then(|()| {
+                        crate::commands::maintenance::sync_mod_organizer_ini(
+                            &args,
+                            &thread_config,
+                            &reporter,
+                        )
+                    }),
+                JobKind::InstallMo2 => {
+                    runtime.block_on(GammaSetup::install_mo2_only(&args, &reporter))
+                }
+                JobKind::InstallCustomMo2 => runtime.block_on(install_custom_mo2(&args, &reporter)),
+                JobKind::CheckGamma => check_gamma(&args, &reporter),
                 JobKind::CheckAnomaly => args
                     .anomaly_dir()
                     .and_then(|dir| CheckAnomaly::run(&dir, &reporter)),
@@ -940,6 +1217,7 @@ impl LauncherApp {
             label,
             handle,
             events: rx,
+            control,
         });
     }
 
@@ -948,10 +1226,17 @@ impl LauncherApp {
             return;
         };
 
-        let mut disconnected = false;
+        let mut handled = 0usize;
+        let mut budget_exhausted = false;
         loop {
+            if handled >= EVENTS_PER_FRAME {
+                budget_exhausted = true;
+                break;
+            }
             match job.events.try_recv() {
-                Ok(TaskEvent::Log(entry)) => push_log(&mut self.logs, entry.message),
+                Ok(TaskEvent::Log(entry)) => {
+                    push_entry(&mut self.logs, severity_of(entry.level), entry.message)
+                }
                 Ok(TaskEvent::OverallProgress {
                     current,
                     total,
@@ -968,14 +1253,18 @@ impl LauncherApp {
                 }
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
+                Err(TryRecvError::Disconnected) => break,
             }
+            handled += 1;
         }
 
-        if disconnected || job.handle.is_finished() {
+        if budget_exhausted {
+            self.running = Some(job);
+            ctx.request_repaint();
+            return;
+        }
+
+        if job.handle.is_finished() {
             let RunningJob { label, handle, .. } = job;
             let _ = handle.join();
             push_log(&mut self.logs, format!("[*] finished: {label}"));
@@ -1027,11 +1316,13 @@ impl LauncherApp {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(16.0);
         ui.vertical_centered(|ui| {
-            ui.heading("STALKER Launcher");
+            ui.label(
+                egui::RichText::new("STALKER LAUNCHER")
+                    .size(19.0)
+                    .strong()
+                    .color(ACCENT),
+            );
             ui.label(format!("{} Instances", self.index.entries.len()));
-            if !self.processes.is_empty() {
-                ui.label(format!("{} running", self.processes.len()));
-            }
         });
         ui.add_space(12.0);
         ui.separator();
@@ -1045,13 +1336,30 @@ impl LauncherApp {
         for (view, label) in entries {
             let selected = self.view == view
                 || (view == View::Instances && self.view == View::Instance);
-            let width = ui.available_width();
-            if ui
-                .add_sized([width, 32.0], egui::Button::new(label).selected(selected))
-                .clicked()
-            {
+            if nav_item(ui, label, selected) {
                 self.view = view;
             }
+        }
+
+        let mut stop: Option<u32> = None;
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(8.0);
+            if self.processes.is_empty() {
+                ui.weak("Nothing is running");
+            }
+            for process in self.processes.iter().rev() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Stop").clicked() {
+                        stop = Some(process.pid);
+                    }
+                    ui.add(egui::Label::new(process.label.as_str()).truncate());
+                });
+            }
+            ui.strong("Running");
+            ui.separator();
+        });
+        if let Some(pid) = stop {
+            self.stop_process(pid);
         }
     }
 
@@ -1063,52 +1371,83 @@ impl LauncherApp {
             return;
         }
 
-        egui::TopBottomPanel::bottom("progress").show(ctx, |ui| {
-            if let Some(job) = &self.running {
-                ui.label(format!("Running: {}", job.label));
-            }
+        let frame = egui::Frame::none()
+            .fill(ctx.style().visuals.panel_fill)
+            .inner_margin(egui::Margin::symmetric(16.0, 10.0));
 
-            if let Some((current, total, label)) = &self.progress.overall {
-                let fraction = if *total == 0 {
-                    0.0
-                } else {
-                    (*current as f32 / *total as f32).clamp(0.0, 1.0)
-                };
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .text(format!("{label} ({current}/{total})"))
-                        .animate(true),
-                );
-            }
+        egui::TopBottomPanel::bottom("progress")
+            .frame(frame)
+            .show(ctx, |ui| {
+                if let Some(job) = &self.running {
+                    let state = job.control.state();
+                    ui.horizontal(|ui| {
+                        ui.strong(job.label.as_str());
+                        ui.weak(state.label());
+                        ui.add_space(16.0);
 
-            for item in &self.progress.downloads {
-                ui.horizontal(|ui| {
-                    ui.label(item.label.as_str());
-                    match item.total {
-                        Some(total) if total > 0 => {
-                            let fraction =
-                                (item.downloaded as f32 / total as f32).clamp(0.0, 1.0);
-                            ui.add(
-                                egui::ProgressBar::new(fraction)
-                                    .desired_width(300.0)
-                                    .text(format!(
-                                        "{} / {}",
-                                        human_bytes(item.downloaded),
-                                        human_bytes(total)
-                                    )),
-                            );
+                        let paused = matches!(state, crate::runner::ControlState::Paused);
+                        if paused {
+                            if ui.button("Resume").clicked() {
+                                job.control.resume();
+                            }
+                        } else if ui.button("Pause").clicked() {
+                            job.control.pause();
                         }
-                        _ => {
-                            ui.spinner();
-                            ui.label(human_bytes(item.downloaded));
+
+                        let stoppable = matches!(
+                            state,
+                            crate::runner::ControlState::Running | crate::runner::ControlState::Paused
+                        );
+                        if ui
+                            .add_enabled(stoppable, egui::Button::new("Stop"))
+                            .clicked()
+                        {
+                            job.control.cancel();
                         }
-                    }
-                    if let Some(speed) = item.speed_bps {
-                        ui.weak(format!("{}/s", human_bytes(speed as u64)));
-                    }
-                });
-            }
-        });
+                    });
+                }
+
+                if let Some((current, total, label)) = &self.progress.overall {
+                    let fraction = if *total == 0 {
+                        0.0
+                    } else {
+                        (*current as f32 / *total as f32).clamp(0.0, 1.0)
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .text(format!("{label} ({current}/{total})"))
+                            .animate(true),
+                    );
+                }
+
+                for item in &self.progress.downloads {
+                    ui.horizontal(|ui| {
+                        ui.label(item.label.as_str());
+                        match item.total {
+                            Some(total) if total > 0 => {
+                                let fraction =
+                                    (item.downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(fraction)
+                                        .desired_width(300.0)
+                                        .text(format!(
+                                            "{} / {}",
+                                            human_bytes(item.downloaded),
+                                            human_bytes(total)
+                                        )),
+                                );
+                            }
+                            _ => {
+                                ui.spinner();
+                                ui.label(human_bytes(item.downloaded));
+                            }
+                        }
+                        if let Some(speed) = item.speed_bps {
+                            ui.weak(format!("{}/s", human_bytes(speed as u64)));
+                        }
+                    });
+                }
+            });
     }
 
     fn instances_view(&mut self, ui: &mut egui::Ui) {
@@ -1171,12 +1510,17 @@ impl LauncherApp {
         };
 
         let busy = self.running.is_some();
+        let generic = kind == InstanceKind::Custom;
+        let folder_label = if generic { "Game folder" } else { "Anomaly folder" };
+        let launcher_label = if generic { "Launcher (.exe)" } else { "Anomaly Launcher (.exe)" };
+        let game_label = if generic { "Game (.exe)" } else { "Anomaly game (.exe)" };
         let base_label = self
             .index
             .find(&id)
             .and_then(|entry| entry.base.clone())
             .and_then(|base_id| self.index.find(&base_id).map(|entry| entry.name.clone()));
         let can_install = base_label.is_none();
+        let deadair = self.index.find(&id).is_some_and(|entry| entry.deadair);
         let processes: Vec<(String, u32)> = self
             .processes
             .iter()
@@ -1188,6 +1532,7 @@ impl LauncherApp {
         let mut save_clicked = false;
         let mut start: Option<JobKind> = None;
         let mut build_stand = false;
+        let mut install_deadair = false;
         let mut launch: Option<LaunchTarget> = None;
 
         ui.add_space(16.0);
@@ -1210,12 +1555,12 @@ impl LauncherApp {
                     ));
                 }
                 ui.add_enabled_ui(base_label.is_none(), |ui| {
-                ui.strong("Paths");
+                section_title(ui, "Paths");
                 egui::Grid::new("paths")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        path_row(ui, "Anomaly folder", &mut self.form.anomaly);
+                        path_row(ui, folder_label, &mut self.form.anomaly);
                         if kind == InstanceKind::Gamma {
                             path_row(ui, "GAMMA folder", &mut self.form.gamma);
                         }
@@ -1223,14 +1568,14 @@ impl LauncherApp {
                     });
 
                 ui.add_space(12.0);
-                ui.strong("Executables");
+                section_title(ui, "Executables");
                 egui::Grid::new("executables")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        path_row(ui, "Mod Organizer 2 (.exe)", &mut self.form.mo2_exe);
-                        path_row(ui, "Anomaly Launcher (.exe)", &mut self.form.launcher_exe);
-                        path_row(ui, "Anomaly game (.exe)", &mut self.form.game_exe);
+                        path_row_kind(ui, "Mod Organizer 2 (.exe)", &mut self.form.mo2_exe, PathKind::File);
+                        path_row_kind(ui, launcher_label, &mut self.form.launcher_exe, PathKind::File);
+                        path_row_kind(ui, game_label, &mut self.form.game_exe, PathKind::File);
                     });
                 ui.add_space(4.0);
                 if ui.button("Auto-detect").clicked() {
@@ -1240,7 +1585,7 @@ impl LauncherApp {
                 });
                 if !cfg!(windows) {
                     ui.add_space(12.0);
-                    ui.strong("Wine / Proton");
+                    section_title(ui, "Wine / Proton");
                     egui::Grid::new("wine")
                         .num_columns(2)
                         .spacing([12.0, 8.0])
@@ -1279,7 +1624,7 @@ impl LauncherApp {
 
                 ui.add_space(16.0);
                 ui.separator();
-                ui.strong("Launch");
+                section_title(ui, "Launch");
                 ui.horizontal(|ui| {
                     if ui.button("Mod Organizer 2").clicked() {
                         launch = Some(LaunchTarget::Mo2);
@@ -1304,7 +1649,7 @@ impl LauncherApp {
 
                 ui.add_space(16.0);
                 ui.separator();
-                ui.strong("Running");
+                section_title(ui, "Running");
                 if processes.is_empty() {
                     ui.weak("Nothing is running for this instance.");
                 }
@@ -1319,7 +1664,7 @@ impl LauncherApp {
 
                 ui.add_space(16.0);
                 ui.separator();
-                ui.strong("Install and check");
+                section_title(ui, "Install and check");
                 ui.horizontal(|ui| {
                     if base_label.is_some() {
                         if ui
@@ -1337,12 +1682,31 @@ impl LauncherApp {
                         {
                             launch = Some(LaunchTarget::Stand);
                         }
+                    } else if deadair {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Install Dead Air"))
+                            .clicked()
+                        {
+                            install_deadair = true;
+                        }
                     } else if kind == InstanceKind::Gamma {
                         if ui
                             .add_enabled(!busy && can_install, egui::Button::new("Install GAMMA"))
                             .clicked()
                         {
                             start = Some(JobKind::InstallGamma);
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Install MO2"))
+                            .clicked()
+                        {
+                            start = Some(JobKind::InstallMo2);
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Check GAMMA"))
+                            .clicked()
+                        {
+                            start = Some(JobKind::CheckGamma);
                         }
                     } else {
                         if ui
@@ -1359,6 +1723,16 @@ impl LauncherApp {
                         }
                     }
                 });
+                if kind == InstanceKind::Custom {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Install MO2 (custom build)"))
+                            .clicked()
+                        {
+                            start = Some(JobKind::InstallCustomMo2);
+                        }
+                    });
+                }
                 ui.add_space(8.0);
                 ui.weak("Progress and output are shown at the bottom and in Logs.");
                 ui.add_space(16.0);
@@ -1378,6 +1752,9 @@ impl LauncherApp {
         }
         if build_stand {
             self.start_stand_build();
+        }
+        if install_deadair {
+            self.start_deadair_install();
         }
         if let Some(job) = start {
             self.start_job(job);
@@ -1435,7 +1812,7 @@ impl LauncherApp {
 
     fn general_tab(&mut self, ui: &mut egui::Ui) {
         if ui.checkbox(&mut self.global.dark_mode, "Dark theme").changed() {
-            ui.ctx().set_visuals(visuals_for(self.global.dark_mode));
+            apply_theme(ui.ctx(), self.global.dark_mode);
         }
 
         ui.add_space(12.0);
@@ -1444,6 +1821,11 @@ impl LauncherApp {
         let mut reset = false;
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.storage_text).desired_width(420.0));
+            if ui.button("Browse...").clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.storage_text = path.display().to_string();
+                }
+            }
             if ui.button("Apply").clicked() {
                 apply = true;
             }
@@ -1561,62 +1943,132 @@ impl LauncherApp {
     }
 
     fn raylink_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label("Direct download links of the engine and the co-op build. Update them when a new build is out.");
+        ui.checkbox(
+            &mut self.global.raylink.hard_links,
+            "Hard-link the other game files instead of copying them",
+        );
         ui.add_space(8.0);
-        egui::Grid::new("raylink")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Engine (.exe)");
-                ui.add(egui::TextEdit::singleline(&mut self.global.raylink.engine_url).desired_width(480.0));
-                ui.end_row();
-                ui.label("Co-op (.zip)");
-                ui.add(egui::TextEdit::singleline(&mut self.global.raylink.coop_url).desired_width(480.0));
-                ui.end_row();
-            });
-        ui.add_space(12.0);
-        ui.checkbox(&mut self.global.raylink.hard_links, "Use hard links for the game folders");
-        ui.weak("On (recommended): bin, gamedata and db are shared with the base GAMMA install through");
-        ui.weak("hard links. The stand takes almost no extra disk space, but it must be on the same drive,");
-        ui.weak("and if the game writes into these folders, the base GAMMA changes too.");
+        ui.weak("The stand is built from G.A.M.M.A. bin, gamedata and db are real folders whose files are links.");
+        ui.weak("mods is a real folder whose mods are links.");
+        ui.weak("The RayLink Engine (bin and gamedata) is placed into the stand folder by the launcher.");
+        ui.weak("Install the Core part (and GAMMA) in the stand's Mod Organizer 2 from downloads.");
+        ui.weak("Writing a file in the stand removes its link and puts a real file in its place.");
         ui.add_space(4.0);
-        ui.weak("Off: every file is copied. The stand is fully independent from the base GAMMA,");
-        ui.weak("but it takes as much disk space as the whole GAMMA install.");
+        ui.weak("appdata is copied once, so saves and settings stay separate. Rebuilding keeps it.");
+        ui.add_space(4.0);
+        ui.weak("Mod Organizer 2 files (profiles, overwrite, settings) are copied, so each setup keeps its own.");
+        ui.add_space(4.0);
+        ui.weak("On: the remaining game files are hard links (no extra space, same drive needed).");
+        ui.weak("Off: they are copied as well.");
         ui.add_space(4.0);
         ui.weak("Rebuild the stand after changing this option.");
     }
 
     fn tray_tab(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.global.tray.start_in_tray, "Start hidden in the tray");
-        ui.checkbox(
-            &mut self.global.tray.minimize_to_tray,
-            "Minimize to the tray instead of the taskbar",
-        );
         ui.add_space(8.0);
-        ui.weak("The tray icon is not connected to the window yet. These values are stored for later.");
     }
 
     fn logs_view(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(16.0);
+        let show = (
+            self.log_filter.show_info,
+            self.log_filter.show_warn,
+            self.log_filter.show_error,
+        );
+        let sort = self.log_filter.sort;
+
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.heading("Logs");
+            ui.add_space(12.0);
+            let count = |severity: Severity| {
+                self.logs
+                    .iter()
+                    .filter(|line| line.severity == severity)
+                    .count()
+            };
+            ui.colored_label(ERROR, format!("{} errors", count(Severity::Error)));
+            ui.colored_label(WARN, format!("{} warnings", count(Severity::Warn)));
+            ui.colored_label(INFO_TEXT, format!("{} info", count(Severity::Info)));
+        });
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.log_filter.show_info, "Info");
+            ui.checkbox(&mut self.log_filter.show_warn, "Warnings");
+            ui.checkbox(&mut self.log_filter.show_error, "Errors");
+            ui.add_space(12.0);
+            egui::ComboBox::from_id_source("log_sort")
+                .selected_text(self.log_filter.sort.label())
+                .show_ui(ui, |ui| {
+                    for option in [LogSort::OldestFirst, LogSort::NewestFirst, LogSort::ErrorsFirst] {
+                        ui.selectable_value(&mut self.log_filter.sort, option, option.label());
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.log_filter.search)
+                    .hint_text("Search")
+                    .desired_width(240.0),
+            );
             if ui.button("Clear").clicked() {
                 self.logs.clear();
             }
         });
         ui.separator();
 
-        if self.logs.is_empty() {
-            ui.label("No log entries yet.");
+        let needle = self.log_filter.search.trim().to_lowercase();
+        let mut rows: Vec<usize> = self
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| match line.severity {
+                Severity::Info => show.0,
+                Severity::Warn => show.1,
+                Severity::Error => show.2,
+            })
+            .filter(|(_, line)| needle.is_empty() || line.text.to_lowercase().contains(&needle))
+            .map(|(index, _)| index)
+            .collect();
+
+        match sort {
+            LogSort::OldestFirst => {}
+            LogSort::NewestFirst => rows.reverse(),
+            LogSort::ErrorsFirst => {
+                rows.sort_by_key(|&index| std::cmp::Reverse(self.logs[index].severity.rank()))
+            }
+        }
+
+        if rows.is_empty() {
+            ui.add_space(8.0);
+            ui.weak("No log entries match the current filter.");
             return;
         }
 
+        let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + 6.0;
+        let follow = sort == LogSort::OldestFirst;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for line in &self.logs {
-                    ui.monospace(line.as_str());
+            .stick_to_bottom(follow)
+            .show_rows(ui, row_height, rows.len(), |ui, range| {
+                for row in range {
+                    let line = &self.logs[rows[row]];
+                    let body = if line.severity == Severity::Info {
+                        TEXT
+                    } else {
+                        line.severity.color()
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(line.severity.tag())
+                                .monospace()
+                                .strong()
+                                .color(line.severity.color()),
+                        );
+                        ui.label(
+                            egui::RichText::new(line.text.as_str())
+                                .monospace()
+                                .color(body),
+                        );
+                    });
                 }
             });
     }
@@ -1733,7 +2185,7 @@ impl LauncherApp {
             if preset.derived && base.is_none() {
                 self.create_error = Some("Create a GAMMA instance first.".to_string());
             } else {
-                match self.create_with(&name, preset.kind, base) {
+                match self.create_with(&name, preset.kind, base, preset.deadair) {
                     Ok(()) => {
                         self.create_open = false;
                         self.new_name.clear();
@@ -1791,28 +2243,38 @@ impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_job(ctx);
         self.poll_processes(ctx);
+        self.poll_launches(ctx);
+        let physical_height = ctx.screen_rect().height() * ctx.pixels_per_point();
+        let target_zoom = (physical_height / 1080.0).clamp(0.8, 1.5);
+        if (ctx.zoom_factor() - target_zoom).abs() > 0.02 {
+            ctx.set_zoom_factor(target_zoom);
+        }
         self.poll_tray(ctx);
 
-        let close_requested = ctx.input(|input| input.viewport().close_requested());
-        if close_requested
-            && !self.quitting
-            && self.global.tray.minimize_to_tray
-            && self.tray.is_some()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.window_visible = false;
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.quitting = true;
         }
 
         egui::SidePanel::left("sidebar")
             .resizable(false)
             .exact_width(SIDEBAR_WIDTH)
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(15, 17, 14))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+            )
             .show(ctx, |ui| self.sidebar(ui));
 
         self.progress_panel(ctx);
 
         let view = self.view;
-        egui::CentralPanel::default().show(ctx, |ui| match view {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(24, 27, 23))
+                    .inner_margin(egui::Margin::symmetric(28.0, 18.0)),
+            )
+            .show(ctx, |ui| match view {
             View::Instances => self.instances_view(ui),
             View::Instance => self.instance_view(ui),
             View::GlobalSettings => self.settings_view(ui),
@@ -1821,6 +2283,89 @@ impl eframe::App for LauncherApp {
 
         self.create_window(ctx);
         self.delete_window(ctx);
+    }
+}
+
+fn run_launch(
+    config: AppConfig,
+    id: String,
+    name: String,
+    target: LaunchTarget,
+    tx: mpsc::Sender<LaunchEvent>,
+) {
+    for message in steam_preflight(&config) {
+        let severity = classify(&message);
+        let _ = tx.send(LaunchEvent::Log(severity, message));
+    }
+
+    let (exe, game_id, label, args): (Option<PathBuf>, &str, &str, Vec<String>) = match target {
+        LaunchTarget::Mo2 => (
+            config.runner.mo2_executable.clone(),
+            "stalker-anomaly-mo2",
+            "Mod Organizer 2",
+            Vec::new(),
+        ),
+        LaunchTarget::AnomalyLauncher => (
+            config.runner.launcher_executable.clone(),
+            "stalker-anomaly-launcher",
+            "Anomaly Launcher",
+            Vec::new(),
+        ),
+        LaunchTarget::Game => (
+            config.runner.game_executable.clone(),
+            "stalker-anomaly",
+            "Anomaly (DX11)",
+            Vec::new(),
+        ),
+        LaunchTarget::Stand => (
+            stand_dir_for(&config, &id).map(|dir| dir.join("ModOrganizer.exe")),
+            "raylink-coop",
+            "RayLink co-op",
+            vec![format!("moshortcut://:{RAYLINK_SHORTCUT_TITLE}")],
+        ),
+        LaunchTarget::ModdedGame => (
+            config.runner.mo2_executable.clone(),
+            "stalker-anomaly-mo2",
+            "Modded game (MO2)",
+            vec![format!(
+                "moshortcut://:{}",
+                config.runner.effective_mo2_shortcut_title()
+            )],
+        ),
+    };
+
+    let Some(exe) = exe else {
+        let _ = tx.send(LaunchEvent::Failed(format!(
+            "{label}: executable path is not set"
+        )));
+        return;
+    };
+
+    let prefix = if cfg!(windows) {
+        None
+    } else {
+        config
+            .runner
+            .wine_prefix
+            .as_ref()
+            .map(|path| expand_path(path))
+    };
+
+    let mut command = build_command(&config, &exe, game_id, &args);
+    match command.spawn() {
+        Ok(child) => {
+            let _ = tx.send(LaunchEvent::Spawned {
+                instance_id: id,
+                label: format!("{name}: {label}"),
+                child,
+                prefix,
+            });
+        }
+        Err(error) => {
+            let _ = tx.send(LaunchEvent::Failed(format!(
+                "could not launch {label}: {error}"
+            )));
+        }
     }
 }
 
@@ -1849,9 +2394,19 @@ fn steam_preflight(config: &AppConfig) -> Vec<String> {
 struct StandPlan {
     base_root: PathBuf,
     stand_dir: PathBuf,
-    engine_url: String,
-    coop_url: String,
     hard_links: bool,
+    mods_source: Option<PathBuf>,
+    mo2_source: Option<PathBuf>,
+}
+
+fn pin_stand_runner(config: &mut AppConfig, id: &str) {
+    if let Some(stand_mo2) = stand_dir_for(config, id)
+        .map(|dir| dir.join("ModOrganizer.exe"))
+        .filter(|path| path.is_file())
+    {
+        config.runner.mo2_executable = Some(stand_mo2);
+        config.runner.mo2_shortcut_title = RAYLINK_SHORTCUT_TITLE.to_string();
+    }
 }
 
 fn stand_dir_for(config: &AppConfig, id: &str) -> Option<PathBuf> {
@@ -1864,105 +2419,492 @@ fn stand_dir_for(config: &AppConfig, id: &str) -> Option<PathBuf> {
     Some(parent.join(format!("{id}_stand")))
 }
 
-async fn download(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>), String> {
+async fn latest_asset(
+    client: &reqwest::Client,
+    repo: &str,
+    extension: &str,
+    prefer: &str,
+) -> Result<(String, String), String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let release: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| format!("{repo}: {error}"))?
+        .json()
+        .await
+        .map_err(|error| format!("{repo}: {error}"))?;
+
+    let tag = release["tag_name"].as_str().unwrap_or("latest").to_string();
+    let assets = release["assets"]
+        .as_array()
+        .ok_or_else(|| format!("{repo} has no release assets"))?;
+
+    let candidates: Vec<(String, String)> = assets
+        .iter()
+        .filter_map(|asset| {
+            let name = asset["name"].as_str()?;
+            let url = asset["browser_download_url"].as_str()?;
+            if name.to_ascii_lowercase().ends_with(extension) {
+                Some((name.to_string(), url.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let wanted = prefer.to_ascii_lowercase();
+    let chosen = candidates
+        .iter()
+        .find(|(name, _)| name.to_ascii_lowercase().contains(&wanted))
+        .or(candidates.first())
+        .ok_or_else(|| format!("no {extension} file in the latest release of {repo} ({tag})"))?;
+
+    Ok((tag, chosen.1.clone()))
+}
+
+async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    reporter: &Reporter,
+) -> Result<(String, Vec<u8>), String> {
     let name = url
         .rsplit('/')
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or("download")
         .to_string();
-    let bytes = client
+
+    let response = client
         .get(url)
         .send()
         .await
         .and_then(|response| response.error_for_status())
-        .map_err(|error| format!("{name}: {error}"))?
-        .bytes()
-        .await
         .map_err(|error| format!("{name}: {error}"))?;
-    Ok((name, bytes.to_vec()))
+    let total = response.content_length();
+    let mut stream = response.bytes_stream();
+
+    let mut data: Vec<u8> = Vec::new();
+    let mut last_report = std::time::Instant::now();
+    reporter.progress(&name, &name, 0, total);
+    while let Some(chunk) = stream.next().await {
+        reporter.checkpoint().map_err(|error| error.to_string())?;
+        let chunk = chunk.map_err(|error| format!("{name}: {error}"))?;
+        data.extend_from_slice(&chunk);
+        if last_report.elapsed() >= Duration::from_millis(250) {
+            reporter.progress(&name, &name, data.len() as u64, total);
+            last_report = std::time::Instant::now();
+        }
+    }
+    reporter.progress(&name, &name, data.len() as u64, total);
+    reporter.task_finished(&name, None);
+    Ok((name, data))
+}
+
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata()
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn unlink(path: &Path) -> Result<(), String> {
+    let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+    let result = if meta.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else if meta.file_type().is_symlink() && cfg!(windows) && path.is_dir() {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    result.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn link_path(source: &Path, link: &Path, is_dir: bool) -> Result<(), String> {
+    if link.symlink_metadata().is_ok() {
+        unlink(link)?;
+    }
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(source, link);
+    #[cfg(windows)]
+    let result = if is_dir {
+        std::os::windows::fs::symlink_dir(source, link)
+    } else {
+        std::os::windows::fs::symlink_file(source, link)
+    };
+    result.map_err(|error| format!("could not link {}: {error}", link.display()))
+}
+
+fn mirror_links(source: &Path, dest: &Path) -> Result<(), String> {
+    if is_link(dest) {
+        unlink(dest)?;
+    }
+    std::fs::create_dir_all(dest).map_err(|error| error.to_string())?;
+    let entries =
+        std::fs::read_dir(source).map_err(|error| format!("{}: {error}", source.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+            mirror_links(&from, &to)?;
+        } else {
+            link_path(&from, &to, false)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|error| error.to_string())?;
+    if path.symlink_metadata().is_ok() {
+        unlink(path)?;
     }
     std::fs::write(path, bytes).map_err(|error| error.to_string())
 }
 
-fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
+fn mirror_mods(source: Option<&Path>, stand_mods: &Path) -> Result<usize, String> {
+    if stand_mods.symlink_metadata().is_ok() {
+        unlink(stand_mods)?;
+    }
+    std::fs::create_dir_all(stand_mods).map_err(|error| error.to_string())?;
+    let Some(source) = source else {
+        return Ok(0);
+    };
+    let entries =
+        std::fs::read_dir(source).map_err(|error| format!("{}: {error}", source.display()))?;
+    let mut linked = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        if !kind.is_dir() && !kind.is_file() {
+            continue;
+        }
+        link_path(
+            &entry.path(),
+            &stand_mods.join(entry.file_name()),
+            kind.is_dir(),
+        )?;
+        linked += 1;
+    }
+    Ok(linked)
+}
+
+fn custom_executables_state(text: &str) -> (usize, bool) {
+    let mut in_section = false;
+    let mut size = 0usize;
+    let mut registered = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line.eq_ignore_ascii_case("[customExecutables]");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("size") {
+            size = value.parse().unwrap_or(0);
+        } else if key.to_ascii_lowercase().ends_with("\\title") {
+            let decoded = value
+                .strip_prefix("@ByteArray(")
+                .and_then(|inner| inner.strip_suffix(')'))
+                .unwrap_or(value)
+                .trim_matches('"');
+            if decoded == RAYLINK_SHORTCUT_TITLE {
+                registered = true;
+            }
+        }
+    }
+    (size, registered)
+}
+
+fn write_into_stand(stand: &Path, relative: &Path, data: &[u8]) -> Result<(), String> {
+    let mut current = stand.to_path_buf();
+    if let Some(parent) = relative.parent() {
+        for part in parent.components() {
+            current.push(part);
+            if is_link(&current) {
+                return Err(format!("refusing to write through link {}", current.display()));
+            }
+        }
+        std::fs::create_dir_all(stand.join(parent)).map_err(|error| error.to_string())?;
+    }
+    write_file(&stand.join(relative), data)
+}
+
+fn extract_engine_part(bytes: &[u8], stand: &Path) -> Result<usize, String> {
     let mut archive =
         zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let mut written = 0usize;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).map_err(|error| error.to_string())?;
         let Some(relative) = file.enclosed_name() else {
             continue;
         };
-        let target = dest.join(relative);
-        if file.is_dir() {
-            std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+        let parts: Vec<String> = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_string())
+            .collect();
+        let inner = match parts.split_first() {
+            Some((top, rest)) if top.eq_ignore_ascii_case(ENGINE_PART_DIR) => rest,
+            _ => continue,
+        };
+        if inner.is_empty() || file.is_dir() {
             continue;
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
+        let target: PathBuf = inner.iter().collect();
         let mut data = Vec::new();
         std::io::copy(&mut file, &mut data).map_err(|error| error.to_string())?;
-        write_file(&target, &data)?;
+        write_into_stand(stand, &target, &data)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn register_stand_shortcut(stand: &Path, reporter: &Reporter) -> Result<(), String> {
+    let ini_path = stand.join(MO2_INI);
+    let original = fsutil::read_text(&ini_path).map_err(|error| error.to_string())?;
+    let (size, registered) = custom_executables_state(&original);
+    if registered {
+        reporter.info(format!(
+            "  [stand] \"{RAYLINK_SHORTCUT_TITLE}\" is already set up in Mod Organizer 2"
+        ));
+        return Ok(());
+    }
+    let index = size + 1;
+    let title_key = format!("{index}\\title");
+    let binary_key = format!("{index}\\binary");
+    let working_key = format!("{index}\\workingDirectory");
+    let custom_key = format!("{index}\\custom");
+    let binary = windows_path(&stand.join("bin").join(STAND_EXE));
+    let working = windows_path(stand);
+    let desired: Vec<(&str, &str, String)> = vec![
+        ("customExecutables", "size", index.to_string()),
+        (
+            "customExecutables",
+            title_key.as_str(),
+            RAYLINK_SHORTCUT_TITLE.to_string(),
+        ),
+        (
+            "customExecutables",
+            binary_key.as_str(),
+            ini_value(format!("@ByteArray({binary})")),
+        ),
+        (
+            "customExecutables",
+            working_key.as_str(),
+            ini_value(format!("@ByteArray({working})")),
+        ),
+        ("customExecutables", custom_key.as_str(), "true".to_string()),
+    ];
+    let text = merge_ini(&original, &desired);
+    write_file(&ini_path, text.as_bytes())?;
+    reporter.info(format!(
+        "  [stand] added \"{RAYLINK_SHORTCUT_TITLE}\" to Mod Organizer 2"
+    ));
+    Ok(())
+}
+
+const LINKED_GAME_DIRS: [&str; 3] = ["bin", "gamedata", "db"];
+const ENGINE_PART_DIR: &str = "Anomaly Coop - Engine";
+const RAYLINK_SHORTCUT_TITLE: &str = "RayLink Co-op";
+const SKIPPED_BASE_ENTRIES: [&str; 6] = [
+    "mods",
+    "downloads",
+    "logs",
+    "crashDumps",
+    "webcache",
+    "nxmhandler.ini",
+];
+const COPIED_GAME_DIRS: [&str; 1] = ["appdata"];
+const MO2_DIRS: [&str; 15] = [
+    "dlls",
+    "explorer++",
+    "imageformats",
+    "licenses",
+    "loot",
+    "platforms",
+    "plugins",
+    "qml",
+    "resources",
+    "styles",
+    "stylesheets",
+    "translations",
+    "tutorials",
+    "profiles",
+    "overwrite",
+];
+const MO2_FILES: [&str; 11] = [
+    "ModOrganizer.exe",
+    "helper.exe",
+    "nxmhandler.exe",
+    "QtWebEngineProcess.exe",
+    "uibase.dll",
+    "usvfs_proxy_x64.exe",
+    "usvfs_proxy_x86.exe",
+    "usvfs_x64.dll",
+    "usvfs_x86.dll",
+    "libcrypto-3-x64.dll",
+    "libssl-3-x64.dll",
+];
+const MO2_INI: &str = "ModOrganizer.ini";
+
+fn mirror_file(
+    from: &Path,
+    to: &Path,
+    use_links: bool,
+    counts: &mut (usize, usize),
+    reporter: &Reporter,
+) -> Result<(), String> {
+    reporter.checkpoint().map_err(|error| error.to_string())?;
+    if to.symlink_metadata().is_ok() {
+        unlink(to)?;
+    }
+    if use_links && std::fs::hard_link(from, to).is_ok() {
+        counts.0 += 1;
+    } else {
+        std::fs::copy(from, to).map_err(|error| format!("{}: {error}", from.display()))?;
+        counts.1 += 1;
     }
     Ok(())
+}
+
+fn mirror_dir(
+    from: &Path,
+    to: &Path,
+    use_links: bool,
+    counts: &mut (usize, usize),
+    reporter: &Reporter,
+) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|error| error.to_string())?;
+    for entry in std::fs::read_dir(from).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        if kind.is_dir() {
+            mirror_dir(&source, &target, use_links, counts, reporter)?;
+        } else if kind.is_file() {
+            mirror_file(&source, &target, use_links, counts, reporter)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_skipped_base_entry(name: &str, skip_mo2: bool) -> bool {
+    name.starts_with('.')
+        || SKIPPED_BASE_ENTRIES
+            .iter()
+            .any(|item| name.eq_ignore_ascii_case(item))
+        || name.eq_ignore_ascii_case("nxmhandler.log")
+        || (skip_mo2
+            && (name.eq_ignore_ascii_case(MO2_INI)
+                || MO2_DIRS.iter().any(|item| name.eq_ignore_ascii_case(item))
+                || MO2_FILES.iter().any(|item| name.eq_ignore_ascii_case(item))))
 }
 
 fn mirror_base(
     base: &Path,
     stand: &Path,
     hard_links: bool,
+    skip_mo2: bool,
     reporter: &Reporter,
 ) -> Result<(), String> {
     std::fs::create_dir_all(stand).map_err(|error| error.to_string())?;
+    let mut counts = (0usize, 0usize);
     let mut linked = 0usize;
-    let mut copied = 0usize;
-
-    for entry in walkdir::WalkDir::new(base).min_depth(1) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                reporter.warn(format!("  [stand] skipped: {error}"));
-                continue;
+    for entry in std::fs::read_dir(base).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy().to_string();
+        if is_skipped_base_entry(&name_text, skip_mo2) {
+            continue;
+        }
+        let from = entry.path();
+        let to = stand.join(&name);
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        if kind.is_dir() {
+            if COPIED_GAME_DIRS
+                .iter()
+                .any(|dir| name_text.eq_ignore_ascii_case(dir))
+            {
+                if !to.exists() {
+                    mirror_dir(&from, &to, false, &mut counts, reporter)?;
+                }
+            } else if LINKED_GAME_DIRS
+                .iter()
+                .any(|dir| name_text.eq_ignore_ascii_case(dir))
+            {
+                mirror_links(&from, &to)?;
+                linked += 1;
+            } else {
+                mirror_dir(&from, &to, hard_links, &mut counts, reporter)?;
             }
-        };
-        let Ok(relative) = entry.path().strip_prefix(base) else {
-            continue;
-        };
-        let target = stand.join(relative);
-
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
-            continue;
+        } else if kind.is_file() {
+            mirror_file(&from, &to, hard_links, &mut counts, reporter)?;
         }
-        if !entry.file_type().is_file() {
-            continue;
-        }
+    }
+    reporter.info(format!(
+        "  [stand] {linked} folder(s) built from links, {} file(s) hard-linked, {} copied",
+        counts.0, counts.1
+    ));
+    Ok(())
+}
 
-        if target.exists() {
-            std::fs::remove_file(&target).map_err(|error| error.to_string())?;
-        }
-
-        let shared = relative
-            .components()
-            .next()
-            .and_then(|first| first.as_os_str().to_str())
-            .is_some_and(|first| LINKED_DIRS.iter().any(|dir| dir.eq_ignore_ascii_case(first)));
-
-        if shared && hard_links && std::fs::hard_link(entry.path(), &target).is_ok() {
-            linked += 1;
-        } else {
-            std::fs::copy(entry.path(), &target).map_err(|error| error.to_string())?;
+fn mirror_mo2(gamma: &Path, stand: &Path, reporter: &Reporter) -> Result<(), String> {
+    let mut copied = 0usize;
+    for dir in MO2_DIRS {
+        let from = gamma.join(dir);
+        let to = stand.join(dir);
+        if from.is_dir() && !to.exists() {
+            fsutil::copy_tree(&from, &to).map_err(|error| error.to_string())?;
             copied += 1;
         }
     }
-
-    reporter.info(format!("  [stand] {linked} file(s) linked, {copied} copied"));
+    for file in MO2_FILES {
+        let from = gamma.join(file);
+        if from.is_file() {
+            let to = stand.join(file);
+            if to.symlink_metadata().is_ok() {
+                unlink(&to)?;
+            }
+            std::fs::copy(&from, &to).map_err(|error| format!("{}: {error}", from.display()))?;
+            copied += 1;
+        }
+    }
+    let ini_source = gamma.join(MO2_INI);
+    let ini_target = stand.join(MO2_INI);
+    if ini_source.is_file() {
+        let original_path = if ini_target.is_file() {
+            &ini_target
+        } else {
+            &ini_source
+        };
+        let original = fsutil::read_text(original_path).map_err(|error| error.to_string())?;
+        let text = merge_ini(
+            &original,
+            &[
+                ("General", "gamePath", ini_value(format!("@ByteArray({})", windows_path(stand)))),
+                ("Settings", "base_directory", ini_value(windows_path(stand))),
+                (
+                    "Settings",
+                    "download_directory",
+                    ini_value(windows_path(&stand.join("downloads"))),
+                ),
+            ],
+        );
+        write_file(&ini_target, text.as_bytes())?;
+        copied += 1;
+    }
+    reporter.info(format!(
+        "  [stand] Mod Organizer 2: {copied} item(s) copied, its profiles and settings are separate from the base install"
+    ));
     Ok(())
 }
 
@@ -1973,26 +2915,244 @@ fn build_stand(plan: &StandPlan, reporter: &Reporter) -> Result<(), String> {
         .build()
         .map_err(|error| error.to_string())?;
 
-    reporter.info("[+] downloading the engine");
-    let (engine_name, engine_bytes) = runtime.block_on(download(&client, &plan.engine_url))?;
-    reporter.info("[+] downloading the co-op build");
-    let (coop_name, coop_bytes) = runtime.block_on(download(&client, &plan.coop_url))?;
-    reporter.info(format!("[+] downloaded {engine_name} and {coop_name}"));
+    reporter.info("[+] looking up the latest RayLink release");
+    let (coop_tag, coop_url) = runtime.block_on(latest_asset(
+        &client,
+        RAYLINK_COOP_REPO,
+        ".zip",
+        "coop",
+    ))?;
+    reporter.info(format!("[+] co-op {coop_tag}"));
+
+    reporter.checkpoint().map_err(|error| error.to_string())?;
+    let (coop_name, coop_bytes) = runtime.block_on(download(&client, &coop_url, reporter))?;
+    reporter.info(format!("[+] downloaded {coop_name}"));
 
     reporter.info(format!("[+] building stand in {}", plan.stand_dir.display()));
-    mirror_base(&plan.base_root, &plan.stand_dir, plan.hard_links, reporter)?;
+    mirror_base(
+        &plan.base_root,
+        &plan.stand_dir,
+        plan.hard_links,
+        plan.mo2_source.is_some(),
+        reporter,
+    )?;
 
-    if engine_name.to_ascii_lowercase().ends_with(".zip") {
-        extract_zip(&engine_bytes, &plan.stand_dir)?;
-    } else {
-        write_file(&plan.stand_dir.join(STAND_EXE), &engine_bytes)?;
-    }
-    extract_zip(&coop_bytes, &plan.stand_dir)?;
+    let mods_dir = plan.stand_dir.join(MODS_DIR_NAME);
+    let linked_mods = mirror_mods(plan.mods_source.as_deref(), &mods_dir)?;
+    reporter.info(format!(
+        "  [stand] {linked_mods} mod(s) linked from GAMMA into mods"
+    ));
 
-    if !plan.stand_dir.join(STAND_EXE).is_file() {
-        return Err(format!("{STAND_EXE} is missing after the install"));
+    if let Some(gamma) = &plan.mo2_source {
+        mirror_mo2(gamma, &plan.stand_dir, reporter)?;
     }
+
+    let engine_files = extract_engine_part(&coop_bytes, &plan.stand_dir)?;
+    reporter.info(format!(
+        "  [stand] {ENGINE_PART_DIR}: {engine_files} file(s) placed into bin and gamedata of the stand"
+    ));
+
+    let downloads = plan.stand_dir.join("downloads");
+    std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
+    write_file(&downloads.join(&coop_name), &coop_bytes)?;
+    reporter.info(format!(
+        "  [stand] {coop_name} is in downloads. Install the Core part (and GAMMA on G.A.M.M.A.) in Mod Organizer 2 of the stand"
+    ));
+
+    if !plan.stand_dir.join("ModOrganizer.exe").is_file() {
+        return Err("ModOrganizer.exe is missing after the install".to_string());
+    }
+    register_stand_shortcut(&plan.stand_dir, reporter)?;
     reporter.info("[*] RayLink stand is ready");
+    Ok(())
+}
+
+const DEAD_AIR_FILES: [&str; 5] = [
+    "1kR80emNU63PlP08tYcq9SsXoJf25zo2m",
+    "1ws0gFhCJcVWtyNjfRUY0JPIi9Bj04mR-",
+    "1vuo_KV05E9y3D5kUybhZKeSjtK54Xeko",
+    "1Wfom0mOVYw8BbrKRQ1hVa8wA2NT2rJ-C",
+    "1bugLzrW7vTlYrPpp7sc5TH1quiefzxvC",
+];
+const DEAD_AIR_NAMES: [&str; 5] = [
+    "setup.exe",
+    "setup-1.bin",
+    "setup-2.bin",
+    "setup-3.bin",
+    "Dead Air 0.98b Bugfixes (31.05.2023).7z",
+];
+
+struct DeadAirPlan {
+    config: AppConfig,
+    cache_dir: PathBuf,
+    game_dir: PathBuf,
+}
+
+fn deadair_game_dir(id: &str) -> PathBuf {
+    instances::data_root()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("games")
+        .join(id)
+}
+
+fn drive_url(id: &str) -> String {
+    format!("https://drive.usercontent.google.com/download?id={id}&export=download&authuser=0&confirm=t")
+}
+
+async fn download_to(
+    client: &reqwest::Client,
+    url: &str,
+    target: &Path,
+    reporter: &Reporter,
+) -> Result<(), String> {
+    if target.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
+        reporter.info(format!("  [dead air] cached: {}", target.display()));
+        return Ok(());
+    }
+
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| error.to_string())?;
+
+    let is_html = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html"));
+    if is_html {
+        return Err("Google Drive returned a web page instead of the file (quota or confirmation)".to_string());
+    }
+
+    let mut partial = target.as_os_str().to_owned();
+    partial.push(".part");
+    let partial = PathBuf::from(partial);
+
+    let mut file = std::fs::File::create(&partial).map_err(|error| error.to_string())?;
+    let total = response.content_length();
+    let label = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download")
+        .to_string();
+    let mut stream = response.bytes_stream();
+    let mut written: u64 = 0;
+    let mut last_report = std::time::Instant::now();
+    reporter.progress(&label, &label, 0, total);
+    while let Some(chunk) = stream.next().await {
+        reporter.checkpoint_async().await.map_err(|error| error.to_string())?;
+        let chunk = chunk.map_err(|error| error.to_string())?;
+        file.write_all(&chunk).map_err(|error| error.to_string())?;
+        written += chunk.len() as u64;
+        if last_report.elapsed() >= Duration::from_millis(250) {
+            reporter.progress(&label, &label, written, total);
+            last_report = std::time::Instant::now();
+        }
+    }
+    reporter.progress(&label, &label, written, total);
+    reporter.task_finished(&label, None);
+    drop(file);
+    std::fs::rename(&partial, target).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn installer_path(path: &Path) -> String {
+    if cfg!(windows) {
+        path.display().to_string()
+    } else {
+        format!("Z:{}", path.display().to_string().replace('/', "\\"))
+    }
+}
+
+fn installer_args(setup_bytes: &[u8], game_dir: &Path) -> Result<Vec<String>, String> {
+    let dir = installer_path(game_dir);
+    if setup_bytes.windows(10).any(|window| window == b"Inno Setup") {
+        return Ok(vec![
+            "/VERYSILENT".to_string(),
+            "/SUPPRESSMSGBOXES".to_string(),
+            "/NORESTART".to_string(),
+            "/SP-".to_string(),
+            format!("/DIR={dir}"),
+        ]);
+    }
+    if setup_bytes.windows(8).any(|window| window == b"Nullsoft") {
+        return Ok(vec!["/S".to_string(), format!("/D={dir}")]);
+    }
+    Err("unknown installer type, run setup.exe manually into the game folder".to_string())
+}
+
+fn merge_dir(source: &Path, destination: &Path, reporter: &Reporter) -> Result<usize, String> {
+    let mut updated = 0usize;
+    for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+
+        if kind.is_dir() {
+            if target.is_file() {
+                return Err(format!("{} is a file here, cannot merge a folder into it", target.display()));
+            }
+            std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+            updated += merge_dir(&entry.path(), &target, reporter)?;
+        } else if kind.is_file() {
+            if target.is_dir() {
+                return Err(format!("{} is a folder here, cannot replace it with a file", target.display()));
+            }
+            if target.exists() {
+                std::fs::remove_file(&target).map_err(|error| error.to_string())?;
+            }
+            std::fs::copy(entry.path(), &target).map_err(|error| error.to_string())?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+fn install_dead_air(plan: &DeadAirPlan, reporter: &Reporter) -> Result<(), String> {
+    std::fs::create_dir_all(&plan.cache_dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&plan.game_dir).map_err(|error| error.to_string())?;
+
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let client = reqwest::Client::builder()
+        .user_agent("stalker-launcher-rs")
+        .build()
+        .map_err(|error| error.to_string())?;
+
+    for (file_id, name) in DEAD_AIR_FILES.iter().zip(DEAD_AIR_NAMES.iter()) {
+        reporter.checkpoint().map_err(|error| error.to_string())?;
+        reporter.info(format!("[+] downloading {name}"));
+        let target = plan.cache_dir.join(name);
+        runtime.block_on(download_to(&client, &drive_url(file_id), &target, reporter))?;
+    }
+    drop(runtime);
+
+    let setup = plan.cache_dir.join(DEAD_AIR_NAMES[0]);
+    let setup_bytes = std::fs::read(&setup).map_err(|error| error.to_string())?;
+    let args = installer_args(&setup_bytes, &plan.game_dir)?;
+
+    reporter.info("[+] running the installer silently");
+    let status = build_command(&plan.config, &setup, "deadair-setup", &args)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("installer finished with {status}"));
+    }
+
+    let archive = plan.cache_dir.join(DEAD_AIR_NAMES[4]);
+    let extract_dir = plan.cache_dir.join("fix-extract");
+    if extract_dir.exists() {
+        std::fs::remove_dir_all(&extract_dir).map_err(|error| error.to_string())?;
+    }
+    std::fs::create_dir_all(&extract_dir).map_err(|error| error.to_string())?;
+    sevenz_rust2::decompress_file(&archive, &extract_dir).map_err(|error| error.to_string())?;
+
+    let updated = merge_dir(&extract_dir, &plan.game_dir, reporter)?;
+    reporter.info(format!(
+        "[*] Dead Air installed and fixes applied: {updated} file(s) updated in {}",
+        plan.game_dir.display()
+    ));
     Ok(())
 }
 
@@ -2033,43 +3193,130 @@ fn kind_defaults(entry: &InstanceEntry) -> AppConfig {
     config
 }
 
+#[derive(Clone, Copy)]
+enum PathKind {
+    Folder,
+    File,
+}
+
 fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    path_row_kind(ui, label, value, PathKind::Folder);
+}
+
+fn path_row_kind(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathKind) {
     ui.label(label);
-    ui.add(egui::TextEdit::singleline(value).desired_width(480.0));
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(value).desired_width(420.0));
+        if ui.button("Browse...").clicked() {
+            let picked = match kind {
+                PathKind::Folder => rfd::FileDialog::new().pick_folder(),
+                PathKind::File => rfd::FileDialog::new().pick_file(),
+            };
+            if let Some(path) = picked {
+                *value = path.display().to_string();
+            }
+        }
+    });
     ui.end_row();
+}
+
+fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let size = egui::vec2(ui.available_width(), 38.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+
+    let background = if selected {
+        Color32::from_rgb(56, 48, 26)
+    } else if hovered {
+        Color32::from_rgb(33, 37, 30)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let color = if selected {
+        ACCENT
+    } else if hovered {
+        TEXT
+    } else {
+        INFO_TEXT
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, background);
+    if selected {
+        let bar = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(0.0, 8.0),
+            egui::vec2(3.0, rect.height() - 16.0),
+        );
+        painter.rect_filled(bar, 2.0, ACCENT);
+    }
+    painter.text(
+        rect.left_center() + egui::vec2(16.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(15.0),
+        color,
+    );
+
+    response.clicked()
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.label(
+        egui::RichText::new(title)
+            .size(17.0)
+            .strong()
+            .color(ACCENT),
+    );
+    ui.separator();
+    ui.add_space(4.0);
 }
 
 fn instance_card(ui: &mut egui::Ui, name: &str, kind: &str, selected: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(CARD_SIZE, Sense::click());
-    let style = ui.style().clone();
-    let visuals = style.interact(&response);
+    let hovered = response.hovered();
 
-    let (stroke_width, stroke_color) = if selected {
-        (4.0_f32, ui.visuals().selection.stroke.color)
+    let accent = if kind.contains("GAMMA") {
+        Color32::from_rgb(214, 150, 70)
+    } else if kind.contains("Custom") {
+        Color32::from_rgb(120, 150, 170)
     } else {
-        (2.0_f32, visuals.fg_stroke.color)
+        ACCENT
+    };
+    let fill = if hovered {
+        Color32::from_rgb(40, 45, 36)
+    } else {
+        Color32::from_rgb(31, 35, 29)
+    };
+    let edge = if selected {
+        accent
+    } else {
+        Color32::from_rgb(50, 56, 46)
     };
 
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        6.0,
-        visuals.weak_bg_fill,
-        Stroke::new(stroke_width, stroke_color),
+    painter.rect_filled(rect, 12.0, fill);
+    painter.rect_stroke(rect, 12.0, Stroke::new(if selected { 2.0 } else { 1.0 }, edge));
+
+    let strip = egui::Rect::from_min_size(
+        rect.min + egui::vec2(18.0, 0.0),
+        egui::vec2(rect.width() - 36.0, 3.0),
     );
+    painter.rect_filled(strip, 2.0, accent);
+
     painter.text(
-        rect.center() - Vec2::new(0.0, 12.0),
+        rect.center() - egui::vec2(0.0, 10.0),
         Align2::CENTER_CENTER,
         name,
         FontId::proportional(18.0),
-        visuals.fg_stroke.color,
+        TEXT,
     );
     painter.text(
-        rect.center() + Vec2::new(0.0, 14.0),
+        rect.center() + egui::vec2(0.0, 14.0),
         Align2::CENTER_CENTER,
         kind,
-        FontId::proportional(13.0),
-        ui.visuals().weak_text_color(),
+        FontId::proportional(12.0),
+        accent,
     );
 
     response
@@ -2103,7 +3350,7 @@ pub fn run() -> eframe::Result<()> {
         "STALKER Launcher",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(visuals_for(global.dark_mode));
+            apply_theme(&cc.egui_ctx, global.dark_mode);
             Ok(Box::new(LauncherApp::new(
                 tray_handle,
                 tray_rx,

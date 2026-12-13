@@ -1,5 +1,5 @@
 use crate::archive::extract_archive;
-use crate::config::ProxyConfig;
+
 use crate::error::{LauncherError, Result};
 use crate::hash::check_hash;
 use crate::report::{human_bytes, human_speed, Reporter};
@@ -20,25 +20,6 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const LOG_INTERVAL: Duration = Duration::from_secs(3);
 const SPEED_SAMPLE_WINDOW: f64 = 0.25;
 const SPEED_SMOOTHING: f64 = 0.3;
-
-pub fn proxy_endpoint(proxy: &ProxyConfig) -> Option<String> {
-    let host = proxy.host.trim();
-    if host.is_empty() {
-        return None;
-    }
-
-    let user = proxy.username.trim();
-    if user.is_empty() {
-        Some(format!("socks5h://{host}:{}", proxy.port))
-    } else {
-        Some(format!(
-            "socks5h://{}:{}@{host}:{}",
-            user,
-            proxy.password.trim(),
-            proxy.port
-        ))
-    }
-}
 
 fn build_client(proxy: Option<&str>) -> Result<Client> {
     let mut builder = Client::builder()
@@ -92,64 +73,6 @@ fn policy() -> NetworkPolicy {
         Err(poisoned) => poisoned.into_inner(),
     };
     guard.clone()
-}
-
-pub fn configure_http_client(proxy: &ProxyConfig, reporter: &Reporter) -> Result<()> {
-    let endpoint = proxy_endpoint(proxy);
-    let always_proxy = proxy.enabled && endpoint.is_some();
-    let auto_retry = proxy.socks5_auto_retry;
-    let threshold = proxy.effective_threshold();
-
-    let direct = Arc::new(build_client(None)?);
-    let routed = match endpoint.as_deref() {
-        Some(url) if always_proxy || auto_retry => Some(Arc::new(build_client(Some(url))?)),
-        _ => None,
-    };
-
-    let credentials = if proxy.username.trim().is_empty() {
-        "anonymous"
-    } else {
-        "authenticated"
-    };
-
-    if always_proxy {
-        reporter.info(format!(
-            "[*] SOCKS5 proxy enabled for every request: {}:{} ({credentials})",
-            proxy.host.trim(),
-            proxy.port
-        ));
-    } else if auto_retry && routed.is_some() {
-        reporter.info(format!(
-            "[*] Networking: direct connection, SOCKS5 fallback to {}:{} armed after {threshold} failed attempt(s)",
-            proxy.host.trim(),
-            proxy.port
-        ));
-    } else if auto_retry {
-        reporter.warn(
-            "[!] Auto Enable on Retries is on but no SOCKS5 host is configured, the fallback stays disabled",
-        );
-    } else {
-        reporter.info("[*] Networking: direct connection, no proxy configured");
-    }
-
-    FAILURE_COUNT.store(0, Ordering::SeqCst);
-    FALLBACK_ACTIVE.store(false, Ordering::SeqCst);
-
-    let updated = NetworkPolicy {
-        direct,
-        proxy: routed,
-        endpoint: endpoint.unwrap_or_default(),
-        always_proxy,
-        auto_retry,
-        threshold,
-    };
-
-    let mut guard = match policy_slot().write() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    *guard = updated;
-    Ok(())
 }
 
 pub fn http_client() -> Arc<Client> {
@@ -215,10 +138,6 @@ pub fn record_network_failure(item: &str, reporter: &Reporter) -> bool {
             false
         }
     }
-}
-
-pub fn fallback_is_active() -> bool {
-    FALLBACK_ACTIVE.load(Ordering::SeqCst)
 }
 
 fn is_retryable(error: &reqwest::Error) -> bool {

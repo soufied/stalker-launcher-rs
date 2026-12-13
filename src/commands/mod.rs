@@ -105,9 +105,4 @@ impl CommandArgs {
             .ok_or_else(|| LauncherError::Other("The GAMMA directory is not configured".into()))
     }
 
-    pub fn final_dir(&self) -> Result<PathBuf> {
-        self.final_path.clone().ok_or_else(|| {
-            LauncherError::Other("The final install directory is not configured".into())
-        })
-    }
 }

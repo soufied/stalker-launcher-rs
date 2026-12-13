@@ -19,7 +19,6 @@ pub struct DefaultInstaller {
 }
 
 impl DefaultInstaller {
-    #[cfg(test)]
     pub fn base(&self) -> &BaseInstaller {
         &self.base
     }

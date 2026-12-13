@@ -22,13 +22,6 @@ const STEAM_SETTINGS_RELATIVE: [&str; 5] = [
     "game/bin/steam_settings",
 ];
 
-const STEAM_SETTINGS_FILES: [&str; 4] = [
-    "force_account_name.txt",
-    "settings/account_name.txt",
-    "persona_name.txt",
-    "settings/user_name.txt",
-];
-
 const STEAM_APPID_FILE_NAME: &str = "steam_appid.txt";
 const MO2_APPID_RELATIVE_DIRS: [&str; 1] = ["overwrite"];
 const USER_LTX_RELATIVE: [&str; 2] = ["appdata/user.ltx", "game/appdata/user.ltx"];
@@ -290,35 +283,6 @@ pub fn strip_lsteamclient_override(overrides: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(";")
-}
-
-pub fn steam_appid_candidates(game_dir: &Path) -> Vec<PathBuf> {
-    STEAM_APPID_RELATIVE
-        .iter()
-        .map(|relative| game_dir.join(relative))
-        .collect()
-}
-
-pub fn steam_settings_candidates(game_dir: &Path) -> Vec<PathBuf> {
-    STEAM_SETTINGS_RELATIVE
-        .iter()
-        .map(|relative| game_dir.join(relative))
-        .collect()
-}
-
-pub fn steam_settings_file_names() -> &'static [&'static str] {
-    &STEAM_SETTINGS_FILES
-}
-
-pub fn user_ltx_candidates(game_dir: &Path, mo2_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = USER_LTX_RELATIVE
-        .iter()
-        .map(|relative| game_dir.join(relative))
-        .collect();
-    if let Some(mo2_dir) = mo2_dir {
-        candidates.extend(mo2_profile_ltx_paths(mo2_dir));
-    }
-    candidates
 }
 
 pub fn steam_exe_stub_path(wine_prefix: &Path) -> PathBuf {

@@ -1,10 +1,7 @@
-use crate::config::{expand_path, AppConfig};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use walkdir::{DirEntry, WalkDir};
+use crate::config::{expand_path};
 
-const SCAN_MAX_DEPTH: usize = 6;
-const MAX_CANDIDATES: usize = 64;
+use std::path::{Path, PathBuf};
+
 const MAX_RUNNER_UPS: usize = 3;
 const PREFERRED_PROTON: &str = "/usr/share/steam/compatibilitytools.d/proton-cachyos-slr";
 
@@ -15,34 +12,14 @@ const USER_COMPAT_TOOLS: [&str; 3] = [
     "$HOME/.local/share/Steam/compatibilitytools.d",
 ];
 
-const PRUNED_DIRECTORIES: [&str; 13] = [
-    ".git",
-    ".svn",
-    ".cache",
-    "__pycache__",
-    "node_modules",
-    "proc",
-    "sys",
-    "dev",
-    "lost+found",
-    "shadercache",
-    "compatdata",
-    "trash",
-    ".trash",
-];
-
 const SCORE_GAMMA_DOTTED: i32 = 400;
 const SCORE_GAMMA_PREFIXED: i32 = 350;
 const SCORE_GAMMA_PLAIN: i32 = 300;
 const SCORE_GAMMA_COMPONENT: i32 = 60;
-const SCORE_GAMMA_NEIGHBOUR: i32 = 70;
 const SCORE_MODPACK_MARKER: i32 = 90;
 const SCORE_INSTANCE_LAYOUT: i32 = 60;
 const SCORE_DOWNLOAD_CACHE: i32 = 20;
-const SCORE_ANOMALY_LAYOUT: i32 = 40;
-const SCORE_ANOMALY_KEYWORD: i32 = 30;
 const SCORE_CONFIGURED_ROOT: i32 = 45;
-const SCORE_SHARED_PARENT: i32 = 45;
 const PENALTY_ARCHIVED: i32 = -120;
 const PENALTY_THIRD_PARTY: i32 = -40;
 const PENALTY_PER_COMPONENT: i32 = -2;
@@ -101,13 +78,6 @@ impl Candidate {
 
 fn lowercase(path: &Path) -> String {
     path.to_string_lossy().to_lowercase().replace('\\', "/")
-}
-
-fn is_named(path: &Path, name: &str) -> bool {
-    path.file_name()
-        .and_then(|value| value.to_str())
-        .map(|value| value.eq_ignore_ascii_case(name))
-        .unwrap_or(false)
 }
 
 fn is_dir_named(path: &Path, name: &str) -> bool {
@@ -185,90 +155,10 @@ fn has_gamma_component(path: &Path) -> bool {
     })
 }
 
-fn neighbourhood_has_gamma(root: &Path) -> bool {
-    let parent = match root.parent() {
-        Some(parent) => parent,
-        None => return false,
-    };
-
-    let entries = match std::fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(_) => return false,
-    };
-
-    entries.flatten().any(|entry| {
-        entry.path().is_dir()
-            && entry
-                .file_name()
-                .to_str()
-                .map(|name| gamma_marker(&name.to_lowercase()).is_some())
-                .unwrap_or(false)
-    })
-}
-
 fn sibling_exists(path: &Path, name: &str) -> bool {
     path.parent()
         .map(|parent| parent.join(name).exists())
         .unwrap_or(false)
-}
-
-fn anomaly_root_of(executable: &Path) -> Option<PathBuf> {
-    let parent = executable.parent()?;
-    if is_dir_named(parent, "bin") {
-        return parent.parent().map(|root| root.to_path_buf());
-    }
-    Some(parent.to_path_buf())
-}
-
-fn looks_like_anomaly_root(root: &Path) -> bool {
-    root.join("bin").is_dir()
-        && (root.join("gamedata").is_dir()
-            || root.join("db").is_dir()
-            || root.join("appdata").is_dir())
-}
-
-fn expanded_common_roots() -> Vec<PathBuf> {
-    let raw_roots = [
-        "$HOME",
-        "$HOME/Games",
-        "$HOME/games",
-        "$HOME/GAMMA",
-        "$HOME/Gamma",
-        "$HOME/Desktop",
-        "$HOME/.local/share",
-        "$HOME/.steam/steam/steamapps/common",
-        "$HOME/.local/share/Steam/steamapps/common",
-        "/mnt",
-        "/media",
-        "/run/media",
-    ];
-
-    raw_roots
-        .iter()
-        .map(|root| expand_path(Path::new(root)))
-        .filter(|root| root.is_dir())
-        .collect()
-}
-
-fn configured_roots(config: &AppConfig) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-
-    for configured in [config.gamma_path.as_deref(), config.anomaly_path.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        let expanded = expand_path(configured);
-        if expanded.is_dir() {
-            roots.push(expanded.clone());
-        }
-        if let Some(parent) = expanded.parent() {
-            if parent.is_dir() {
-                roots.push(parent.to_path_buf());
-            }
-        }
-    }
-
-    roots
 }
 
 fn drop_nested(roots: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -283,56 +173,6 @@ fn drop_nested(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     }
 
     kept
-}
-
-fn scan_roots(config: &AppConfig) -> Vec<PathBuf> {
-    let mut roots = configured_roots(config);
-    roots.extend(expanded_common_roots());
-    roots.retain(|root| root.is_dir());
-    drop_nested(roots)
-}
-
-fn is_pruned(entry: &DirEntry) -> bool {
-    if !entry.file_type().is_dir() {
-        return false;
-    }
-
-    let name = entry.file_name().to_string_lossy().to_lowercase();
-    PRUNED_DIRECTORIES.contains(&name.as_str())
-}
-
-fn gather<F>(roots: &[PathBuf], matcher: F) -> Vec<PathBuf>
-where
-    F: Fn(&Path) -> bool,
-{
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut found: Vec<PathBuf> = Vec::new();
-
-    for root in roots {
-        let walker = WalkDir::new(root)
-            .max_depth(SCAN_MAX_DEPTH)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|entry| entry.depth() == 0 || !is_pruned(entry));
-
-        for entry in walker.filter_map(|entry| entry.ok()) {
-            if !entry.file_type().is_file() || !matcher(entry.path()) {
-                continue;
-            }
-
-            let path = entry.path().to_path_buf();
-            let key = path.canonicalize().unwrap_or_else(|_| path.clone());
-            if seen.insert(key) {
-                found.push(path);
-            }
-
-            if found.len() >= MAX_CANDIDATES {
-                return found;
-            }
-        }
-    }
-
-    found
 }
 
 fn score_common(candidate: &mut Candidate, configured: &[PathBuf]) {
@@ -403,41 +243,6 @@ fn score_mo2(path: PathBuf, configured: &[PathBuf]) -> Candidate {
             SCORE_DOWNLOAD_CACHE,
             "a populated download cache is present",
         );
-    }
-
-    candidate
-}
-
-fn score_anomaly(path: PathBuf, configured: &[PathBuf], affinity: Option<&Path>) -> Candidate {
-    let mut candidate = Candidate::new(path);
-    score_common(&mut candidate, configured);
-
-    if let Some(root) = anomaly_root_of(&candidate.path) {
-        if looks_like_anomaly_root(&root) {
-            candidate.award(
-                SCORE_ANOMALY_LAYOUT,
-                "the folder carries a real Anomaly layout",
-            );
-        }
-        if neighbourhood_has_gamma(&root) {
-            candidate.award(
-                SCORE_GAMMA_NEIGHBOUR,
-                "a GAMMA installation sits in the same folder",
-            );
-        }
-    }
-
-    if lowercase(&candidate.path).contains("anomaly") {
-        candidate.award(SCORE_ANOMALY_KEYWORD, "path contains the Anomaly keyword");
-    }
-
-    if let Some(sibling) = affinity.and_then(|path| path.parent()) {
-        if candidate.path.starts_with(sibling) {
-            candidate.award(
-                SCORE_SHARED_PARENT,
-                "shares a parent folder with the selected GAMMA installation",
-            );
-        }
     }
 
     candidate
@@ -577,71 +382,6 @@ pub fn detect_proton(messages: &mut Vec<String>) -> Option<PathBuf> {
         fallback.display()
     ));
     Some(fallback)
-}
-
-pub fn autodetect(config: &AppConfig) -> DetectionResult {
-    let mut result = DetectionResult::default();
-    let roots = scan_roots(config);
-    let configured = configured_roots(config);
-
-    if roots.is_empty() {
-        result
-            .messages
-            .push("[!] No candidate directory was available to scan".to_string());
-        result.proton_path = detect_proton(&mut result.messages);
-        return result;
-    }
-
-    result.messages.push(format!(
-        "[*] Scanning {} root(s) up to {SCAN_MAX_DEPTH} levels deep",
-        roots.len()
-    ));
-
-    let mo2_candidates: Vec<Candidate> = gather(&roots, |path| is_named(path, "ModOrganizer.exe"))
-        .into_iter()
-        .map(|path| score_mo2(path, &configured))
-        .collect();
-    result.mo2_executable = select(mo2_candidates, "Mod Organizer 2", &mut result.messages);
-    result.gamma_path = result
-        .mo2_executable
-        .as_ref()
-        .and_then(|path| path.parent())
-        .map(|parent| parent.to_path_buf());
-
-    let affinity = result.gamma_path.clone();
-
-    let launcher_candidates: Vec<Candidate> =
-        gather(&roots, |path| is_named(path, "AnomalyLauncher.exe"))
-            .into_iter()
-            .map(|path| score_anomaly(path, &configured, affinity.as_deref()))
-            .collect();
-    result.launcher_executable = select(
-        launcher_candidates,
-        "the Anomaly launcher",
-        &mut result.messages,
-    );
-    result.anomaly_path = result
-        .launcher_executable
-        .as_deref()
-        .and_then(anomaly_root_of);
-
-    let game_candidates: Vec<Candidate> = gather(&roots, is_anomaly_binary)
-        .into_iter()
-        .map(|path| {
-            let mut candidate = score_anomaly(path, &configured, affinity.as_deref());
-            let (points, reason) = renderer_rank(&candidate.path);
-            candidate.award(points, reason);
-            candidate
-        })
-        .collect();
-    result.game_executable = select(game_candidates, "the game binary", &mut result.messages);
-
-    if result.anomaly_path.is_none() {
-        result.anomaly_path = result.game_executable.as_deref().and_then(anomaly_root_of);
-    }
-
-    result.proton_path = detect_proton(&mut result.messages);
-    result
 }
 
 #[cfg(test)]

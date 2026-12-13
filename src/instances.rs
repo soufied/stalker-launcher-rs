@@ -20,8 +20,6 @@ pub enum InstanceKind {
 }
 
 impl InstanceKind {
-    pub const ALL: [InstanceKind; 3] = [InstanceKind::Anomaly, InstanceKind::Gamma, InstanceKind::Custom];
-
     pub fn label(&self) -> &'static str {
         match self {
             InstanceKind::Gamma => "GAMMA",
@@ -39,6 +37,8 @@ pub struct InstanceEntry {
     pub kind: InstanceKind,
     #[serde(default)]
     pub base: Option<String>,
+    #[serde(default)]
+    pub deadair: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +78,7 @@ impl InstanceIndex {
                 name: kind.label().to_string(),
                 kind,
                 base: None,
+                deadair: false,
             }],
         }
     }
@@ -118,6 +119,7 @@ impl InstanceIndex {
             name: name.trim().to_string(),
             kind,
             base: None,
+            deadair: false,
         });
         id
     }
@@ -289,6 +291,8 @@ mod tests {
                 id: DEFAULT_INSTANCE_ID.to_string(),
                 name: "GAMMA".to_string(),
                 kind: InstanceKind::Gamma,
+                base: None,
+                deadair: false,
             }],
         }
     }

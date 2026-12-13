@@ -3,7 +3,8 @@ use crate::fsutil::copy_tree;
 use crate::mods::downloader::base::{github_capture, request_with_failover, DefaultDownloader};
 use crate::report::Reporter;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,26 +24,70 @@ fn git_available() -> bool {
     })
 }
 
-fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<()> {
+fn git_status_result(args: &[&str], status: ExitStatus) -> Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    Err(LauncherError::CommandFailed {
+        command: "git".to_string(),
+        message: format!("git {} exited with {status}", args.join(" ")),
+    })
+}
+
+fn run_git(args: &[&str], cwd: Option<&Path>, reporter: Option<&Reporter>) -> Result<()> {
     let mut cmd = Command::new("git");
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
 
-    let status = cmd.status().map_err(|e| LauncherError::CommandFailed {
+    let Some(reporter) = reporter else {
+        let status = cmd.status().map_err(|e| LauncherError::CommandFailed {
+            command: "git".to_string(),
+            message: e.to_string(),
+        })?;
+        return git_status_result(args, status);
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| LauncherError::CommandFailed {
         command: "git".to_string(),
         message: e.to_string(),
     })?;
 
-    if !status.success() {
-        return Err(LauncherError::CommandFailed {
-            command: "git".to_string(),
-            message: format!("git {} exited with {status}", args.join(" ")),
-        });
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut line: Vec<u8> = Vec::new();
+        let mut last_flush = std::time::Instant::now();
+        let mut byte = [0u8; 1];
+        while let Ok(1) = stderr.read(&mut byte) {
+            match byte[0] {
+                b'\r' | b'\n' => {
+                    let text = String::from_utf8_lossy(&line).trim().to_string();
+                    let line_end = byte[0] == b'\n';
+                    if !text.is_empty()
+                        && (line_end || last_flush.elapsed() >= std::time::Duration::from_secs(1))
+                    {
+                        reporter.info(format!("    git: {text}"));
+                        last_flush = std::time::Instant::now();
+                    }
+                    line.clear();
+                }
+                other => line.push(other),
+            }
+        }
+        let rest = String::from_utf8_lossy(&line).trim().to_string();
+        if !rest.is_empty() {
+            reporter.info(format!("    git: {rest}"));
+        }
     }
 
-    Ok(())
+    let status = child.wait().map_err(|e| LauncherError::CommandFailed {
+        command: "git".to_string(),
+        message: e.to_string(),
+    })?;
+    git_status_result(args, status)
 }
 
 fn run_git_output(args: &[&str], cwd: Option<&Path>) -> Result<String> {
@@ -137,18 +182,18 @@ impl GithubDownloader {
 
         if !archive.is_dir() {
             std::fs::create_dir_all(&archive)?;
-            run_git(&["init", "--bare"], Some(&archive))?;
+            run_git(&["init", "--bare"], Some(&archive), None)?;
         }
 
         let remote_url = format!("https://github.com/{user}/{project}");
         let remotes = run_git_output(&["remote"], Some(&archive)).unwrap_or_default();
         if !remotes.lines().any(|l| l.trim() == user) {
-            run_git(&["remote", "add", &user, &remote_url], Some(&archive))?;
+            run_git(&["remote", "add", &user, &remote_url], Some(&archive), None)?;
         }
 
         let label = format!("Fetching remote {user} from {project}");
         reporter.task_started(self.inner.url(), &label);
-        let result = run_git(&["fetch", &user], Some(&archive));
+        let result = run_git(&["fetch", &user], Some(&archive), Some(reporter));
         reporter.task_finished(
             self.inner.url(),
             result.as_ref().err().map(|e| e.to_string()),
@@ -223,12 +268,19 @@ impl GithubDownloader {
 
     pub fn extract(&self, to: &Path) -> Result<()> {
         match self.mode {
-            Some(Mode::Git) => self.extract_git(to),
+            Some(Mode::Git) => self.extract_git(to, None),
             _ => self.extract_http(to),
         }
     }
 
-    fn extract_git(&self, to: &Path) -> Result<()> {
+    pub fn extract_reporting(&self, to: &Path, reporter: &Reporter) -> Result<()> {
+        match self.mode {
+            Some(Mode::Git) => self.extract_git(to, Some(reporter)),
+            _ => self.extract_http(to),
+        }
+    }
+
+    fn extract_git(&self, to: &Path, reporter: Option<&Reporter>) -> Result<()> {
         let archive = self.inner.archive()?;
         let revision = self.revision.clone().ok_or_else(|| {
             LauncherError::Other("no revision set, call download() first".to_string())
@@ -247,13 +299,14 @@ impl GithubDownloader {
                 &revision,
             ],
             Some(&archive),
+            reporter,
         )?;
 
         if tmp.path() != to {
             copy_tree(tmp.path(), to)?;
         }
 
-        run_git(&["worktree", "prune"], Some(&archive))?;
+        run_git(&["worktree", "prune"], Some(&archive), None)?;
         Ok(())
     }
 

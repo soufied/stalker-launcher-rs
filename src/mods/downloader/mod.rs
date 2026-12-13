@@ -98,6 +98,13 @@ impl Downloader {
         }
     }
 
+    pub fn extract_reporting(&self, to: &Path, reporter: &Reporter) -> Result<()> {
+        match self {
+            Downloader::Github(downloader) => downloader.extract_reporting(to, reporter),
+            _ => self.extract(to),
+        }
+    }
+
     pub fn extract(&self, to: &Path) -> Result<()> {
         match self {
             Downloader::Default(downloader) => downloader.extract(to),
