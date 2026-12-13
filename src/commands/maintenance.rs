@@ -9,7 +9,9 @@ use crate::fsutil::{self, PermissionOutcome};
 use crate::mods::{modpack_data_dir, read_mod_maker};
 use crate::process::{self, SharedProcessRegistry};
 use crate::report::{human_bytes, Reporter};
-use crate::runner::{escape_ini_backslashes, linux_to_wine_path, repaired_wine_path, wine_path_needs_repair};
+use crate::runner::{
+    escape_ini_backslashes, linux_to_wine_path, repaired_wine_path, wine_path_needs_repair,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,9 +52,7 @@ fn has_suffix(path: &Path, suffixes: &[&str]) -> bool {
 }
 
 fn has_temp_prefix(name: &str) -> bool {
-    TEMP_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    TEMP_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 fn top_level_files(dir: &Path) -> Vec<PathBuf> {
@@ -111,11 +111,7 @@ pub fn estimate_reclaimable(config: &AppConfig) -> SpaceEstimate {
     estimate
 }
 
-fn remove_entries(
-    entries: Vec<PathBuf>,
-    what: &str,
-    reporter: &Reporter,
-) -> Result<(usize, u64)> {
+fn remove_entries(entries: Vec<PathBuf>, what: &str, reporter: &Reporter) -> Result<(usize, u64)> {
     let mut removed = 0usize;
     let mut freed = 0u64;
     let mut failures = 0usize;
@@ -413,7 +409,9 @@ pub fn rebuild_mod_cache(args: &CommandArgs, reporter: &Reporter) -> Result<()> 
     ));
 
     for name in broken.iter().take(MISSING_PREVIEW_LIMIT) {
-        reporter.warn(format!("  ! {name} has no meta.ini, Sync / Update will rebuild it"));
+        reporter.warn(format!(
+            "  ! {name} has no meta.ini, Sync / Update will rebuild it"
+        ));
     }
 
     for name in orphaned.iter().take(MISSING_PREVIEW_LIMIT) {
@@ -691,7 +689,11 @@ pub fn sync_mod_organizer_ini(
     reporter.info(format!("[+] Synchronising {}", target.display()));
 
     let desired = vec![
-        ("General", "gameName", ini_value("Stalker Anomaly".to_string())),
+        (
+            "General",
+            "gameName",
+            ini_value("Stalker Anomaly".to_string()),
+        ),
         (
             "General",
             "gamePath",
@@ -708,7 +710,11 @@ pub fn sync_mod_organizer_ini(
             "version",
             config.mo_version.trim_start_matches('v').to_string(),
         ),
-        ("Settings", "base_directory", ini_value(windows_path(&gamma))),
+        (
+            "Settings",
+            "base_directory",
+            ini_value(windows_path(&gamma)),
+        ),
         (
             "Settings",
             "download_directory",
@@ -817,7 +823,10 @@ pub fn reindex_presets(args: &CommandArgs, reporter: &Reporter) -> Result<()> {
             fs::write(&settings, PROFILE_SETTINGS)?;
         }
 
-        reporter.info(format!("  - Deployed preset {stem} to {}", profile.display()));
+        reporter.info(format!(
+            "  - Deployed preset {stem} to {}",
+            profile.display()
+        ));
         deployed += 1;
     }
 
@@ -836,8 +845,15 @@ struct PermissionReport {
     skipped: usize,
 }
 
-fn normalize_permissions(root: &Path, report: &mut PermissionReport, reporter: &Reporter) -> Result<()> {
-    for entry in WalkDir::new(root).into_iter().filter_map(|entry| entry.ok()) {
+fn normalize_permissions(
+    root: &Path,
+    report: &mut PermissionReport,
+    reporter: &Reporter,
+) -> Result<()> {
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+    {
         reporter.checkpoint()?;
 
         let file_type = entry.file_type();
@@ -873,7 +889,10 @@ pub fn fix_permissions(args: &CommandArgs, reporter: &Reporter) -> Result<()> {
 
     for root in [mods, downloads] {
         if !root.exists() {
-            reporter.warn(format!("[!] Skipping {}, it does not exist", root.display()));
+            reporter.warn(format!(
+                "[!] Skipping {}, it does not exist",
+                root.display()
+            ));
             continue;
         }
 
@@ -932,11 +951,7 @@ mod tests {
     #[test]
     fn existing_keys_are_updated_in_place() {
         let original = "[General]\ngameName=Stalker Anomaly\ngamePath=@ByteArray(Z:\\old)\n";
-        let desired = vec![(
-            "General",
-            "gamePath",
-            "@ByteArray(Z:\\new)".to_string(),
-        )];
+        let desired = vec![("General", "gamePath", "@ByteArray(Z:\\new)".to_string())];
 
         let merged = merge_ini(original, &desired);
 
@@ -1002,15 +1017,15 @@ mod tests {
 
         assert_eq!(changes.len(), 2);
         assert!(repaired.contains("gamePath=@ByteArray(Z:/mnt/yo/Anomaly)"));
-        assert!(repaired.contains(
-            "base_directory=Z:/mnt/yo/Games/STALKER_Gamma/S.T.A.L.K.E.R. - Gamma"
-        ));
+        assert!(repaired
+            .contains("base_directory=Z:/mnt/yo/Games/STALKER_Gamma/S.T.A.L.K.E.R. - Gamma"));
         assert!(repaired.contains("nexus_api_key=secret"));
     }
 
     #[test]
     fn healthy_files_are_left_alone() {
-        let original = "[Settings]\nbase_directory=Z:/mnt/yo/Games\nmod_directory=%BASE_DIR%/mods\n";
+        let original =
+            "[Settings]\nbase_directory=Z:/mnt/yo/Games\nmod_directory=%BASE_DIR%/mods\n";
         let (_, changes) = repair_ini_text(original, Path::new("/a"), Path::new("/mnt/yo/Games"));
 
         assert!(changes.is_empty());
@@ -1018,8 +1033,14 @@ mod tests {
 
     #[test]
     fn interrupted_downloads_are_recognised_by_suffix() {
-        assert!(has_suffix(Path::new("/a/mod.zip.part"), &INCOMPLETE_SUFFIXES));
-        assert!(has_suffix(Path::new("/a/mod.CRDOWNLOAD"), &INCOMPLETE_SUFFIXES));
+        assert!(has_suffix(
+            Path::new("/a/mod.zip.part"),
+            &INCOMPLETE_SUFFIXES
+        ));
+        assert!(has_suffix(
+            Path::new("/a/mod.CRDOWNLOAD"),
+            &INCOMPLETE_SUFFIXES
+        ));
         assert!(!has_suffix(Path::new("/a/mod.zip"), &INCOMPLETE_SUFFIXES));
         assert!(has_suffix(Path::new("/a/mod.7Z"), &ARCHIVE_SUFFIXES));
     }

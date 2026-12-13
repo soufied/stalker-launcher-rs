@@ -44,8 +44,14 @@ impl ModDbDownloader {
 
         let mut result = HashMap::new();
         for row in document.select(&row_sel) {
-            let name = row.select(&h5_sel).next().map(|e| e.text().collect::<String>());
-            let value = row.select(&span_sel).next().map(|e| e.text().collect::<String>());
+            let name = row
+                .select(&h5_sel)
+                .next()
+                .map(|e| e.text().collect::<String>());
+            let value = row
+                .select(&span_sel)
+                .next()
+                .map(|e| e.text().collect::<String>());
 
             if let (Some(name), Some(value)) = (name, value) {
                 let name = name.trim().to_string();
@@ -56,7 +62,11 @@ impl ModDbDownloader {
             }
         }
 
-        if let Some(href) = document.select(&dl_sel).next().and_then(|e| e.value().attr("href")) {
+        if let Some(href) = document
+            .select(&dl_sel)
+            .next()
+            .and_then(|e| e.value().attr("href"))
+        {
             result.insert("Download".to_string(), href.trim().to_string());
         }
 
@@ -83,15 +93,20 @@ impl ModDbDownloader {
         Ok(response.url().to_string())
     }
 
-    async fn set_vars_from_metadata(&mut self, reporter: &Reporter) -> Result<HashMap<String, String>> {
+    async fn set_vars_from_metadata(
+        &mut self,
+        reporter: &Reporter,
+    ) -> Result<HashMap<String, String>> {
         if self.iurl.is_empty() {
             return Ok(HashMap::new());
         }
 
         match Self::parse_metadata(&self.iurl, reporter).await {
             Ok(metadata) => {
-                self.inner.set_archive_hash(metadata.get("MD5 Hash").cloned());
-                self.inner.set_user_wanted_name(metadata.get("Filename").cloned());
+                self.inner
+                    .set_archive_hash(metadata.get("MD5 Hash").cloned());
+                self.inner
+                    .set_user_wanted_name(metadata.get("Filename").cloned());
                 Ok(metadata)
             }
             Err(LauncherError::Network(e)) if e.is_status() => Ok(HashMap::new()),
@@ -99,9 +114,16 @@ impl ModDbDownloader {
         }
     }
 
-    pub async fn check(&mut self, to: &Path, update_cache: bool, reporter: &Reporter) -> Result<()> {
+    pub async fn check(
+        &mut self,
+        to: &Path,
+        update_cache: bool,
+        reporter: &Reporter,
+    ) -> Result<()> {
         if self.iurl.is_empty() {
-            return Err(LauncherError::Other("No Info URL provided for this mod".to_string()));
+            return Err(LauncherError::Other(
+                "No Info URL provided for this mod".to_string(),
+            ));
         }
 
         let metadata = self.set_vars_from_metadata(reporter).await?;
@@ -134,7 +156,12 @@ impl ModDbDownloader {
         self.inner.check(to, update_cache, reporter).await
     }
 
-    pub async fn download(&mut self, to: &Path, use_cached: bool, reporter: &Reporter) -> Result<PathBuf> {
+    pub async fn download(
+        &mut self,
+        to: &Path,
+        use_cached: bool,
+        reporter: &Reporter,
+    ) -> Result<PathBuf> {
         let _ = self.set_vars_from_metadata(reporter).await?;
         let resolved = Self::get_download_url(self.inner.url(), reporter).await?;
         self.inner.set_url(resolved);

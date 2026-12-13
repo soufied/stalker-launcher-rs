@@ -116,9 +116,7 @@ pub fn prepare_file_target(path: &Path) -> Result<()> {
 }
 
 pub fn apply_archive_file_mode(path: &Path, archived_mode: Option<u32>) {
-    let executable = archived_mode
-        .map(|mode| mode & 0o111 != 0)
-        .unwrap_or(false);
+    let executable = archived_mode.map(|mode| mode & 0o111 != 0).unwrap_or(false);
 
     let mode = if executable {
         EXECUTABLE_MODE
@@ -136,7 +134,10 @@ pub fn relax_tree_permissions(root: &Path) {
 
     raise_permissions(root, MINIMUM_DIRECTORY_BITS);
 
-    for entry in WalkDir::new(root).into_iter().filter_map(|entry| entry.ok()) {
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+    {
         let file_type = entry.file_type();
 
         if file_type.is_symlink() {
@@ -249,9 +250,33 @@ pub fn which(binary: &str) -> Option<PathBuf> {
     }
 
     let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(binary))
-        .find(|candidate| candidate.is_file())
+    let extensions = executable_extensions();
+    for dir in std::env::split_paths(&paths) {
+        let plain = dir.join(binary);
+        if plain.is_file() {
+            return Some(plain);
+        }
+        for extension in &extensions {
+            let candidate = dir.join(format!("{binary}{extension}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn executable_extensions() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+        .split(';')
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 pub fn tool_available(binary: &str) -> bool {

@@ -95,11 +95,21 @@ impl GithubDownloader {
         self.inner.archive()
     }
 
-    pub async fn check(&mut self, _to: &Path, _update_cache: bool, _reporter: &Reporter) -> Result<()> {
+    pub async fn check(
+        &mut self,
+        _to: &Path,
+        _update_cache: bool,
+        _reporter: &Reporter,
+    ) -> Result<()> {
         Ok(())
     }
 
-    pub async fn download(&mut self, to: &Path, use_cached: bool, reporter: &Reporter) -> Result<PathBuf> {
+    pub async fn download(
+        &mut self,
+        to: &Path,
+        use_cached: bool,
+        reporter: &Reporter,
+    ) -> Result<PathBuf> {
         reporter.checkpoint_async().await?;
 
         if git_available() {
@@ -113,7 +123,10 @@ impl GithubDownloader {
 
     fn download_git(&mut self, to: &Path, reporter: &Reporter) -> Result<PathBuf> {
         let (user, project, revision) = github_capture(self.inner.url()).ok_or_else(|| {
-            LauncherError::Other(format!("{} is not a valid github.com URL", self.inner.url()))
+            LauncherError::Other(format!(
+                "{} is not a valid github.com URL",
+                self.inner.url()
+            ))
         })?;
 
         let archive = to.join(format!("{project}.git"));
@@ -136,22 +149,34 @@ impl GithubDownloader {
         let label = format!("Fetching remote {user} from {project}");
         reporter.task_started(self.inner.url(), &label);
         let result = run_git(&["fetch", &user], Some(&archive));
-        reporter.task_finished(self.inner.url(), result.as_ref().err().map(|e| e.to_string()));
+        reporter.task_finished(
+            self.inner.url(),
+            result.as_ref().err().map(|e| e.to_string()),
+        );
         result?;
 
         Ok(archive)
     }
 
-    async fn download_http(&mut self, to: &Path, use_cached: bool, reporter: &Reporter) -> Result<PathBuf> {
+    async fn download_http(
+        &mut self,
+        to: &Path,
+        use_cached: bool,
+        reporter: &Reporter,
+    ) -> Result<PathBuf> {
         let (user, project, _) = github_capture(self.inner.url()).ok_or_else(|| {
-            LauncherError::Other(format!("{} is not a valid github.com URL", self.inner.url()))
+            LauncherError::Other(format!(
+                "{} is not a valid github.com URL",
+                self.inner.url()
+            ))
         })?;
 
         if self.inner.url().contains("release") || self.inner.url().ends_with(".zip") {
             let name = self.inner.url().rsplit('/').next().unwrap_or_default();
             let revision = name.split('.').next().unwrap_or_default().to_string();
             self.revision = Some(revision.clone());
-            self.inner.set_archive(to.join(format!("{project}-{revision}.zip")));
+            self.inner
+                .set_archive(to.join(format!("{project}-{revision}.zip")));
             return self.inner.download(to, use_cached, None, reporter).await;
         }
 
@@ -187,9 +212,11 @@ impl GithubDownloader {
             .to_string();
 
         self.revision = Some(sha.clone());
+        self.inner.set_url(format!(
+            "https://github.com/{user}/{project}/archive/refs/heads/{branch}.zip"
+        ));
         self.inner
-            .set_url(format!("https://github.com/{user}/{project}/archive/refs/heads/{branch}.zip"));
-        self.inner.set_archive(to.join(format!("{project}-{sha}.zip")));
+            .set_archive(to.join(format!("{project}-{sha}.zip")));
 
         self.inner.download(to, use_cached, None, reporter).await
     }
@@ -203,17 +230,22 @@ impl GithubDownloader {
 
     fn extract_git(&self, to: &Path) -> Result<()> {
         let archive = self.inner.archive()?;
-        let revision = self
-            .revision
-            .clone()
-            .ok_or_else(|| LauncherError::Other("no revision set, call download() first".to_string()))?;
+        let revision = self.revision.clone().ok_or_else(|| {
+            LauncherError::Other("no revision set, call download() first".to_string())
+        })?;
 
         let tmp = tempfile::Builder::new()
             .prefix("gamma-launcher-github-extract-")
             .tempdir()?;
 
         run_git(
-            &["worktree", "add", "--detach", &tmp.path().to_string_lossy(), &revision],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &tmp.path().to_string_lossy(),
+                &revision,
+            ],
             Some(&archive),
         )?;
 

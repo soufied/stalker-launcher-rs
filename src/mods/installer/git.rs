@@ -21,27 +21,17 @@ impl GitResourceInstaller {
         }
     }
 
-    pub fn base(&self) -> &BaseInstaller {
-        &self.base
-    }
-
     pub fn base_mut(&mut self) -> &mut BaseInstaller {
         &mut self.base
-    }
-
-    pub fn into_base(self) -> BaseInstaller {
-        self.base
-    }
-
-    pub fn info(&self) -> &ModInfo {
-        self.base.info()
     }
 
     pub fn gamedata_iterator(root: &Path) -> Vec<PathBuf> {
         WalkDir::new(root)
             .into_iter()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_type().is_dir() && entry.file_name().to_string_lossy() == "gamedata")
+            .filter(|entry| {
+                entry.file_type().is_dir() && entry.file_name().to_string_lossy() == "gamedata"
+            })
             .map(|entry| entry.into_path())
             .collect()
     }

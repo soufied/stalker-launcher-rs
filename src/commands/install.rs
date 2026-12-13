@@ -1,10 +1,10 @@
 use crate::commands::check::CheckAnomaly;
 use crate::commands::maintenance;
 use crate::commands::CommandArgs;
-use crate::error::{LauncherError, Result};
 use crate::config::MODPACK_DIR_NAME;
+use crate::error::{LauncherError, Result};
 use crate::fsutil::{copy_tree, directory_has_entries, prepare_file_target};
-use crate::mods::{base_archive, git_resource, modpack_data_dir, moddb_archive, read_mod_maker};
+use crate::mods::{base_archive, git_resource, moddb_archive, modpack_data_dir, read_mod_maker};
 use crate::report::Reporter;
 use crate::userltx::UserLtx;
 use std::fs;
@@ -216,8 +216,9 @@ impl FullInstall {
             "[+] Setting custom G.A.M.M.A. definition to: {revision}"
         ));
 
-        let mut archive =
-            base_archive(format!("https://github.com/{repository}/archive/{revision}.zip"));
+        let mut archive = base_archive(format!(
+            "https://github.com/{repository}/archive/{revision}.zip"
+        ));
         archive.download(dl_dir, false, reporter).await?;
         archive.extract(grok_mod_dir)?;
 
@@ -281,7 +282,8 @@ impl FullInstall {
         let total = mods.len();
 
         if force_recheck {
-            reporter.info("[*] Force recheck is enabled, every mod will be verified and reinstalled");
+            reporter
+                .info("[*] Force recheck is enabled, every mod will be verified and reinstalled");
         } else {
             reporter.info("[*] Mods that are already installed and valid will be skipped");
         }
@@ -343,11 +345,17 @@ impl FullInstall {
         reporter.info("[+] Installing Git Resources");
 
         let mut resource = git_resource(LARGE_FILES_URL, false);
-        resource.base_mut().download(dl_dir, false, reporter).await?;
+        resource
+            .base_mut()
+            .download(dl_dir, false, reporter)
+            .await?;
         resource.install(mod_dir, reporter)?;
 
         let mut resource = git_resource(GUNSLINGER_URL, true);
-        resource.base_mut().download(dl_dir, false, reporter).await?;
+        resource
+            .base_mut()
+            .download(dl_dir, false, reporter)
+            .await?;
         resource.install(&mod_dir.join(GUNSLINGER_MOD_DIR), reporter)?;
 
         Ok(())
@@ -448,4 +456,3 @@ impl FullInstall {
         Ok(())
     }
 }
-

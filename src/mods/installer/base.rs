@@ -11,6 +11,11 @@ pub struct BaseInstaller {
 }
 
 impl BaseInstaller {
+    #[cfg(test)]
+    pub fn downloader(&self) -> Option<&Downloader> {
+        self.downloader.as_ref()
+    }
+
     pub fn new(info: ModInfo) -> Self {
         let downloader = Downloader::from_info(&info);
         Self { info, downloader }
@@ -18,10 +23,6 @@ impl BaseInstaller {
 
     pub fn info(&self) -> &ModInfo {
         &self.info
-    }
-
-    pub fn downloader(&self) -> Option<&Downloader> {
-        self.downloader.as_ref()
     }
 
     pub fn downloader_mut(&mut self) -> Option<&mut Downloader> {
@@ -39,18 +40,6 @@ impl BaseInstaller {
                 self.info.display_title()
             ))
         })
-    }
-
-    pub async fn check(
-        &mut self,
-        dl_dir: &Path,
-        update_cache: bool,
-        reporter: &Reporter,
-    ) -> Result<()> {
-        match self.downloader_mut() {
-            Some(downloader) => downloader.check(dl_dir, update_cache, reporter).await,
-            None => Ok(()),
-        }
     }
 
     pub async fn download(

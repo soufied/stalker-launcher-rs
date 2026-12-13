@@ -68,11 +68,7 @@ pub fn read_selected_profile_name(mo2_path: &Path) -> Result<String> {
     let ini_path = mo2_path.join("ModOrganizer.ini");
 
     let text = std::fs::read_to_string(&ini_path).map_err(|error| {
-        LauncherError::RunnerConfig(format!(
-            "could not read {}: {}",
-            ini_path.display(),
-            error
-        ))
+        LauncherError::RunnerConfig(format!("could not read {}: {}", ini_path.display(), error))
     })?;
 
     parse_selected_profile(&text).ok_or_else(|| {
@@ -159,7 +155,8 @@ mod tests {
 
     #[test]
     fn ignores_selected_profile_outside_general() {
-        let ini = "[Settings]\nselected_profile=WrongSection\n[General]\nselected_profile=Correct\n";
+        let ini =
+            "[Settings]\nselected_profile=WrongSection\n[General]\nselected_profile=Correct\n";
         assert_eq!(parse_selected_profile(ini).as_deref(), Some("Correct"));
     }
 

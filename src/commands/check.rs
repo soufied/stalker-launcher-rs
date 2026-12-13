@@ -23,10 +23,7 @@ impl CheckAnomaly {
             }
 
             let (hash, file) = line.split_once(' ').ok_or_else(|| {
-                LauncherError::Other(format!(
-                    "malformed line in {}: {line}",
-                    checksums.display()
-                ))
+                LauncherError::Other(format!("malformed line in {}: {line}", checksums.display()))
             })?;
 
             let relative = file
@@ -69,7 +66,11 @@ impl CheckAnomaly {
 pub struct CheckMd5;
 
 impl CheckMd5 {
-    fn purge_unused_files(dl_dir: &Path, downloaders: &[Downloader], reporter: &Reporter) -> Result<()> {
+    fn purge_unused_files(
+        dl_dir: &Path,
+        downloaders: &[Downloader],
+        reporter: &Reporter,
+    ) -> Result<()> {
         let mut files_in_use: HashSet<PathBuf> = HashSet::new();
         for downloader in downloaders {
             if let Ok(archive) = downloader.archive() {
@@ -112,10 +113,8 @@ impl CheckMd5 {
             }
         }
 
-        let mut downloaders: Vec<Downloader> = order
-            .iter()
-            .filter_map(|url| by_url.remove(url))
-            .collect();
+        let mut downloaders: Vec<Downloader> =
+            order.iter().filter_map(|url| by_url.remove(url)).collect();
 
         reporter.warn(
             "This is a bit intensive for ModDB. You may be heavily checked by Cloudflare \

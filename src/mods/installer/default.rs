@@ -19,14 +19,15 @@ pub struct DefaultInstaller {
 }
 
 impl DefaultInstaller {
+    #[cfg(test)]
+    pub fn base(&self) -> &BaseInstaller {
+        &self.base
+    }
+
     pub fn new(info: ModInfo) -> Self {
         Self {
             base: BaseInstaller::new(info),
         }
-    }
-
-    pub fn base(&self) -> &BaseInstaller {
-        &self.base
     }
 
     pub fn base_mut(&mut self) -> &mut BaseInstaller {

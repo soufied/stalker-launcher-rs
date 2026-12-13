@@ -6,6 +6,7 @@ use crate::process::{ProcessCategory, SharedProcessRegistry};
 use crate::report::Reporter;
 use crate::steam_identity;
 use chrono::Local;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -334,6 +335,11 @@ pub enum LaunchTarget {
 }
 
 impl LaunchTarget {
+    #[cfg(test)]
+    pub fn runs_game_process(&self) -> bool {
+        matches!(self, LaunchTarget::Game | LaunchTarget::ModdedGame)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             LaunchTarget::ModOrganizer => "Mod Organizer 2",
@@ -341,10 +347,6 @@ impl LaunchTarget {
             LaunchTarget::Game => "Anomaly",
             LaunchTarget::ModdedGame => "Anomaly (Modded)",
         }
-    }
-
-    pub fn runs_game_process(&self) -> bool {
-        matches!(self, LaunchTarget::Game | LaunchTarget::ModdedGame)
     }
 
     pub fn executable_target(&self) -> LaunchTarget {
@@ -437,7 +439,10 @@ pub fn resolve_mo2_root(config: &AppConfig) -> Option<PathBuf> {
 }
 
 fn sync_active_profile_identity(config: &AppConfig, target: LaunchTarget, reporter: &Reporter) {
-    if !matches!(target, LaunchTarget::ModOrganizer | LaunchTarget::ModdedGame) {
+    if !matches!(
+        target,
+        LaunchTarget::ModOrganizer | LaunchTarget::ModdedGame
+    ) {
         return;
     }
     let Some(mo2_root) = resolve_mo2_root(config) else {
@@ -489,6 +494,19 @@ fn build_invocation(
     target: LaunchTarget,
     reporter: &Reporter,
 ) -> Vec<String> {
+    let mut parts = launcher_prefix(config, reporter);
+    parts.push(executable.to_string_lossy().to_string());
+    parts.extend(target_arguments(config, target));
+    parts
+}
+
+#[cfg(windows)]
+fn launcher_prefix(_config: &AppConfig, _reporter: &Reporter) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+fn launcher_prefix(config: &AppConfig, reporter: &Reporter) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     if config.runner.use_gamemode {
         if tool_available("gamemoderun") {
@@ -502,9 +520,15 @@ fn build_invocation(
     } else {
         parts.push("wine".to_string());
     }
-    parts.push(executable.to_string_lossy().to_string());
+    parts
+}
+
+fn target_arguments(config: &AppConfig, target: LaunchTarget) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
     if target == LaunchTarget::ModdedGame {
-        parts.push(moshortcut_argument(&config.runner.effective_mo2_shortcut_title()));
+        parts.push(moshortcut_argument(
+            &config.runner.effective_mo2_shortcut_title(),
+        ));
     }
     if target == LaunchTarget::Game && config.spacewar.steam_spacewar_mode {
         let nickname = steam_identity::effective_nickname(config);
@@ -617,7 +641,11 @@ fn apply_environment(
     reporter.info(format!(
         "[*] Preparing environment for target: {} (Spacewar mode: {})",
         target.label(),
-        if config.spacewar.steam_spacewar_mode { "enabled" } else { "disabled" }
+        if config.spacewar.steam_spacewar_mode {
+            "enabled"
+        } else {
+            "disabled"
+        }
     ));
     let umu_id = if config.runner.umu_id.trim().is_empty() {
         DEFAULT_UMU_ID.to_string()
@@ -625,14 +653,14 @@ fn apply_environment(
         config.runner.umu_id.trim().to_string()
     };
     command.env("GAMEID", &umu_id);
-    
+
     if spacewar_identity_applies(config, target) {
         command.env("STORE", "steam");
         log_env_var(reporter, "STORE", "steam");
     } else {
         command.env("STORE", "none");
     }
-    
+
     let wine_prefix = config.runner.wine_prefix.as_deref().map(expand_path);
     if let Some(prefix) = wine_prefix.as_deref() {
         let prefix_display = prefix.to_string_lossy().to_string();
@@ -641,9 +669,10 @@ fn apply_environment(
         command.env("WINEPREFIX", prefix);
         command.env("PROTONPREFIX", prefix);
     } else {
-        reporter.warn("  [env] no Wine prefix is configured, WINEPREFIX will not be set".to_string());
+        reporter
+            .warn("  [env] no Wine prefix is configured, WINEPREFIX will not be set".to_string());
     }
-    
+
     if let Some(proton) = config.runner.proton_path.as_deref().map(expand_path) {
         if !proton.is_dir() {
             reporter.warn(format!(
@@ -653,7 +682,7 @@ fn apply_environment(
         }
         command.env("PROTONPATH", &proton);
     }
-    
+
     let mut wine_dll_overrides = String::new();
     if config.runner.wine_dll_overrides_enabled {
         wine_dll_overrides = config.runner.wine_dll_overrides.trim().to_string();
@@ -669,7 +698,7 @@ fn apply_environment(
         );
         wine_dll_overrides = steam_identity::strip_lsteamclient_override(&wine_dll_overrides);
     }
-    
+
     if config.runner.omp_threads_enabled {
         command.env("OMP_NUM_THREADS", config.runner.omp_threads.to_string());
     }
@@ -696,7 +725,8 @@ fn apply_environment(
 
     if target != LaunchTarget::ModOrganizer {
         apply_graphics_environment(command, &config.graphics);
-        wine_dll_overrides = merge_dll_overrides(&wine_dll_overrides, &config.graphics.dll_overrides);
+        wine_dll_overrides =
+            merge_dll_overrides(&wine_dll_overrides, &config.graphics.dll_overrides);
     }
 
     let mut identity_report = None;
@@ -705,7 +735,7 @@ fn apply_environment(
             "[*] Spacewar mode is active for target {}, injecting Steam identity environment",
             target.label()
         ));
-        
+
         let report = steam_identity::sync_all(config, reporter)?;
         let nickname = steam_identity::effective_nickname(config);
 
@@ -731,8 +761,7 @@ fn apply_environment(
 
         if config.spacewar.steam_check_running {
             reporter.info(
-                "  [steam-detect] verifying native Steam process before launching"
-                    .to_string(),
+                "  [steam-detect] verifying native Steam process before launching".to_string(),
             );
             if !steam_identity::is_steam_running_now_verbose(reporter) {
                 reporter.warn(
@@ -812,7 +841,10 @@ fn open_log_file(executable: &Path, target: LaunchTarget) -> Option<std::fs::Fil
         return None;
     }
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let file_name = format!("{}-{stamp}.log", target.label().to_lowercase().replace(' ', "_"));
+    let file_name = format!(
+        "{}-{stamp}.log",
+        target.label().to_lowercase().replace(' ', "_")
+    );
     std::fs::File::create(logs_dir.join(file_name)).ok()
 }
 
@@ -862,9 +894,8 @@ pub fn launch(
     }
     apply_environment(&mut command, config, target, reporter)?;
     command.stdin(Stdio::null());
-    let log_file = open_log_file(&executable, target).and_then(|file| {
-        file.try_clone().ok().map(|clone| (file, clone))
-    });
+    let log_file = open_log_file(&executable, target)
+        .and_then(|file| file.try_clone().ok().map(|clone| (file, clone)));
     match log_file {
         Some((stderr_file, stdout_file)) => {
             command.stdout(Stdio::from(stdout_file));
@@ -875,6 +906,7 @@ pub fn launch(
             command.stderr(Stdio::null());
         }
     }
+    #[cfg(unix)]
     command.process_group(0);
     reporter.info(format!(
         "[+] Launching {} via: {}",
@@ -930,7 +962,9 @@ mod tests {
     #[test]
     fn absolute_paths_become_forward_slash_drive_paths() {
         assert_eq!(
-            linux_to_wine_path(Path::new("/mnt/yo/Games/STALKER_Gamma/S.T.A.L.K.E.R. - Gamma")),
+            linux_to_wine_path(Path::new(
+                "/mnt/yo/Games/STALKER_Gamma/S.T.A.L.K.E.R. - Gamma"
+            )),
             "Z:/mnt/yo/Games/STALKER_Gamma/S.T.A.L.K.E.R. - Gamma"
         );
     }
@@ -1012,7 +1046,10 @@ mod tests {
         let mut config = AppConfig::default();
         config.spacewar.steam_spacewar_mode = true;
         assert!(spacewar_identity_applies(&config, LaunchTarget::Game));
-        assert!(spacewar_identity_applies(&config, LaunchTarget::ModOrganizer));
+        assert!(spacewar_identity_applies(
+            &config,
+            LaunchTarget::ModOrganizer
+        ));
         assert!(!spacewar_identity_applies(&config, LaunchTarget::Launcher));
     }
 
@@ -1020,7 +1057,10 @@ mod tests {
     fn spacewar_identity_never_applies_when_mode_is_off() {
         let config = AppConfig::default();
         assert!(!spacewar_identity_applies(&config, LaunchTarget::Game));
-        assert!(!spacewar_identity_applies(&config, LaunchTarget::ModOrganizer));
+        assert!(!spacewar_identity_applies(
+            &config,
+            LaunchTarget::ModOrganizer
+        ));
         assert!(!spacewar_identity_applies(&config, LaunchTarget::Launcher));
     }
 
@@ -1144,9 +1184,13 @@ mod tests {
     #[test]
     fn wine_dll_overrides_disabling_lsteamclient_are_stripped_before_spawn() {
         let overrides = "openal32=n,b;lsteamclient=b;xaudio2_7=n";
-        assert!(steam_identity::dll_override_disables_lsteamclient(overrides));
+        assert!(steam_identity::dll_override_disables_lsteamclient(
+            overrides
+        ));
         let cleaned = steam_identity::strip_lsteamclient_override(overrides);
-        assert!(!steam_identity::dll_override_disables_lsteamclient(&cleaned));
+        assert!(!steam_identity::dll_override_disables_lsteamclient(
+            &cleaned
+        ));
         assert_eq!(cleaned, "openal32=n,b;xaudio2_7=n");
     }
 }

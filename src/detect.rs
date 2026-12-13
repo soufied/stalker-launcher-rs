@@ -399,7 +399,10 @@ fn score_mo2(path: PathBuf, configured: &[PathBuf]) -> Candidate {
     }
 
     if sibling_exists(&candidate.path, "downloads") {
-        candidate.award(SCORE_DOWNLOAD_CACHE, "a populated download cache is present");
+        candidate.award(
+            SCORE_DOWNLOAD_CACHE,
+            "a populated download cache is present",
+        );
     }
 
     candidate
@@ -501,11 +504,6 @@ fn compat_tool_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-pub fn list_proton_builds() -> Vec<PathBuf> {
-    let mut messages = Vec::new();
-    proton_builds(&mut messages)
-}
-
 fn proton_builds(messages: &mut Vec<String>) -> Vec<PathBuf> {
     let mut builds = Vec::new();
 
@@ -539,6 +537,10 @@ fn build_named(builds: &[PathBuf], needle: &str) -> Option<PathBuf> {
 }
 
 pub fn detect_proton(messages: &mut Vec<String>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+
     let preferred = PathBuf::from(PREFERRED_PROTON);
     if preferred.is_dir() {
         messages.push(format!(
@@ -550,7 +552,8 @@ pub fn detect_proton(messages: &mut Vec<String>) -> Option<PathBuf> {
 
     let builds = proton_builds(messages);
     if builds.is_empty() {
-        messages.push("[!] No Proton build was found in any compatibility tools folder".to_string());
+        messages
+            .push("[!] No Proton build was found in any compatibility tools folder".to_string());
         return None;
     }
 
@@ -663,8 +666,14 @@ mod tests {
     #[test]
     fn dotted_variants_outrank_plain_ones() {
         let configured = Vec::new();
-        let dotted = score_mo2(PathBuf::from("/Games/G.A.M.M.A./ModOrganizer.exe"), &configured);
-        let plain = score_mo2(PathBuf::from("/Games/gamma_pack/ModOrganizer.exe"), &configured);
+        let dotted = score_mo2(
+            PathBuf::from("/Games/G.A.M.M.A./ModOrganizer.exe"),
+            &configured,
+        );
+        let plain = score_mo2(
+            PathBuf::from("/Games/gamma_pack/ModOrganizer.exe"),
+            &configured,
+        );
 
         assert!(dotted.score > plain.score);
     }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-const USER_AGENT: &str = concat!("gamma-launcher-rust/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("stalker-launcher-rs/", env!("CARGO_PKG_VERSION"));
 const MAX_ATTEMPTS: u32 = 4;
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -201,7 +201,10 @@ pub fn record_network_failure(item: &str, reporter: &Reporter) -> bool {
                 "[Network] Direct download failed {} for {item}. Engaging SOCKS5 proxy fallback...",
                 failure_wording(failures)
             ));
-            reporter.info(format!("[Network] Routing {item} through {}", policy.endpoint));
+            reporter.info(format!(
+                "[Network] Routing {item} through {}",
+                policy.endpoint
+            ));
             true
         }
         None => {
@@ -296,7 +299,11 @@ pub fn github_capture(url: &str) -> Option<(String, String, Option<String>)> {
 pub fn url_basename(url: &str) -> String {
     let path = match reqwest::Url::parse(url) {
         Ok(parsed) => parsed.path().to_string(),
-        Err(_) => url.split(&['?', '#'][..]).next().unwrap_or_default().to_string(),
+        Err(_) => url
+            .split(&['?', '#'][..])
+            .next()
+            .unwrap_or_default()
+            .to_string(),
     };
     path.rsplit('/').next().unwrap_or_default().to_string()
 }
@@ -353,7 +360,9 @@ impl DefaultDownloader {
 
     pub fn archive(&self) -> Result<PathBuf> {
         self.archive.clone().ok_or_else(|| {
-            LauncherError::Other("archive not available, run check() or download() first".to_string())
+            LauncherError::Other(
+                "archive not available, run check() or download() first".to_string(),
+            )
         })
     }
 
@@ -424,7 +433,9 @@ impl DefaultDownloader {
             let label = hash_label(&archive);
             let outcome = check_hash(&archive, &expected, reporter, &label)?;
             if !outcome.matches() {
-                reporter.error(format!("Hash verification failed after download for {name}"));
+                reporter.error(format!(
+                    "Hash verification failed after download for {name}"
+                ));
                 return Err(LauncherError::HashMismatch {
                     file: archive,
                     expected: outcome.expected,
@@ -466,7 +477,12 @@ impl DefaultDownloader {
         })
     }
 
-    pub async fn check(&mut self, to: &Path, update_cache: bool, reporter: &Reporter) -> Result<()> {
+    pub async fn check(
+        &mut self,
+        to: &Path,
+        update_cache: bool,
+        reporter: &Reporter,
+    ) -> Result<()> {
         self.set_archive_name(to)?;
 
         if self.archive()?.exists() {
@@ -502,7 +518,9 @@ impl DefaultDownloader {
                     return Ok(archive);
                 }
                 Some(checksum) => {
-                    reporter.info(format!("[*] Verifying cached archive {name} before download"));
+                    reporter.info(format!(
+                        "[*] Verifying cached archive {name} before download"
+                    ));
                     let label = hash_label(&archive);
                     let outcome = check_hash(&archive, checksum, reporter, &label)?;
                     if outcome.matches() {
@@ -532,7 +550,9 @@ impl DefaultDownloader {
             match self.fetch(&archive, reporter).await {
                 Ok(()) => return Ok(archive),
                 Err(LauncherError::Cancelled) => return Err(LauncherError::Cancelled),
-                Err(LauncherError::Network(error)) if attempt < MAX_ATTEMPTS && is_retryable(&error) => {
+                Err(LauncherError::Network(error))
+                    if attempt < MAX_ATTEMPTS && is_retryable(&error) =>
+                {
                     reporter.warn(format!("[!] Transfer of {name} failed: {error}"));
                     let engaged = record_network_failure(&name, reporter);
                     attempt += 1;
@@ -726,7 +746,8 @@ mod tests {
     #[test]
     fn captures_archive_revision() {
         let captured =
-            github_capture("https://github.com/Grokitach/Stalker_GAMMA/archive/abc123.zip").unwrap();
+            github_capture("https://github.com/Grokitach/Stalker_GAMMA/archive/abc123.zip")
+                .unwrap();
         assert_eq!(captured.1, "Stalker_GAMMA");
         assert_eq!(captured.2, Some("abc123".to_string()));
     }
@@ -773,7 +794,10 @@ mod tests {
             None,
         );
         downloader.set_archive_name(Path::new("/tmp")).unwrap();
-        assert_eq!(downloader.archive().unwrap(), PathBuf::from("/tmp/custom.zip"));
+        assert_eq!(
+            downloader.archive().unwrap(),
+            PathBuf::from("/tmp/custom.zip")
+        );
     }
 
     #[test]

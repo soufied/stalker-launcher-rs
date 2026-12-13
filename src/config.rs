@@ -8,8 +8,8 @@ pub const DOWNLOADS_DIR_NAME: &str = "downloads";
 pub const MODS_DIR_NAME: &str = "mods";
 pub const GROK_INSTALLER_DIR_NAME: &str = ".Grok's Modpack Installer";
 pub const MODPACK_DIR_NAME: &str = "G.A.M.M.A";
+#[cfg(not(windows))]
 const FALLBACK_PROTON_PATH: &str = "/usr/share/steam/compatibilitytools.d/proton-cachyos-slr";
-pub const NATIVE_STEAM_PATH_DEFAULT: &str = "$HOME/.local/share/Steam";
 pub const SPACEWAR_APPID: &str = "480";
 
 fn default_true() -> bool {
@@ -36,12 +36,22 @@ fn default_mo2_shortcut_title() -> String {
     DEFAULT_MO2_SHORTCUT_TITLE.to_string()
 }
 
+#[cfg(windows)]
 fn default_wine_prefix() -> Option<PathBuf> {
-    Some(PathBuf::from(
-        "$HOME/.local/share/wineprefixes/stalker_anomaly_gamma",
-    ))
+    None
 }
 
+#[cfg(not(windows))]
+fn default_wine_prefix() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("wineprefixes").join("stalker_anomaly_gamma"))
+}
+
+#[cfg(windows)]
+fn default_proton_path() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
 fn default_proton_path() -> Option<PathBuf> {
     let mut messages = Vec::new();
     let detected = crate::detect::detect_proton(&mut messages);
@@ -57,7 +67,7 @@ fn default_umu_enabled() -> bool {
 }
 
 fn default_cache_path() -> Option<PathBuf> {
-    Some(PathBuf::from("/tmp"))
+    Some(std::env::temp_dir())
 }
 
 fn default_proxy_port() -> u16 {
@@ -84,12 +94,12 @@ pub fn default_dxvk_config() -> String {
 }
 
 fn default_player_nickname() -> String {
-    match std::env::var("USER") {
-        Ok(value) if !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("steamuser") => {
-            value.trim().to_string()
-        }
-        _ => "Stalker".to_string(),
-    }
+    ["USER", "USERNAME"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty() && !value.eq_ignore_ascii_case("steamuser"))
+        .unwrap_or_else(|| "Stalker".to_string())
 }
 
 pub fn default_xray_dll_overrides() -> String {
@@ -475,16 +485,8 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn executable_dir() -> Result<PathBuf> {
-        let exe = std::env::current_exe().context("could not determine the running executable path")?;
-        let parent = exe
-            .parent()
-            .context("the running executable has no parent directory")?;
-        Ok(parent.to_path_buf())
-    }
-
     pub fn config_path() -> Result<PathBuf> {
-        Ok(Self::executable_dir()?.join(CONFIG_FILE_NAME))
+        crate::instances::active_config_path()
     }
 
     pub fn load() -> Self {
@@ -493,9 +495,25 @@ impl AppConfig {
 
     fn try_load() -> Result<Self> {
         let path = Self::config_path()?;
-        let data = std::fs::read_to_string(&path)?;
+        Self::read_file(&path)
+    }
+
+    pub fn read_file(path: &Path) -> Result<Self> {
+        let data = std::fs::read_to_string(path)?;
         let config = toml::from_str(&data).context("failed to parse config.toml")?;
         Ok(config)
+    }
+
+    pub fn as_template(&self, instance_id: &str) -> Self {
+        let mut template = self.clone();
+        template.anomaly_path = None;
+        template.gamma_path = None;
+        template.usvfs_final_path = None;
+        template.runner.mo2_executable = None;
+        template.runner.launcher_executable = None;
+        template.runner.game_executable = None;
+        template.runner.wine_prefix = Some(crate::instances::default_prefix_for(instance_id));
+        template
     }
 
     pub fn save(&self) -> Result<()> {
@@ -522,7 +540,8 @@ impl AppConfig {
     }
 
     pub fn mods_dir(&self) -> Option<PathBuf> {
-        self.expanded_gamma_dir().map(|gamma| gamma.join(MODS_DIR_NAME))
+        self.expanded_gamma_dir()
+            .map(|gamma| gamma.join(MODS_DIR_NAME))
     }
 
     pub fn grok_installer_dir(&self) -> Option<PathBuf> {

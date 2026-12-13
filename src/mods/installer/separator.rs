@@ -21,18 +21,15 @@ pub struct SeparatorInstaller {
 }
 
 impl SeparatorInstaller {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            base: BaseInstaller::new(ModInfo::separator(name)),
-        }
-    }
-
+    #[cfg(test)]
     pub fn base(&self) -> &BaseInstaller {
         &self.base
     }
 
-    pub fn base_mut(&mut self) -> &mut BaseInstaller {
-        &mut self.base
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            base: BaseInstaller::new(ModInfo::separator(name)),
+        }
     }
 
     pub fn into_base(self) -> BaseInstaller {

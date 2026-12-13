@@ -64,7 +64,12 @@ impl Downloader {
         }
     }
 
-    pub async fn check(&mut self, to: &Path, update_cache: bool, reporter: &Reporter) -> Result<()> {
+    pub async fn check(
+        &mut self,
+        to: &Path,
+        update_cache: bool,
+        reporter: &Reporter,
+    ) -> Result<()> {
         reporter.checkpoint_async().await?;
         begin_network_item(self.url(), reporter);
 

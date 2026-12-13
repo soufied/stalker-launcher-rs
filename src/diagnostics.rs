@@ -23,21 +23,7 @@ pub struct DiagnosticReport {
     pub checks: Vec<DiagnosticCheck>,
 }
 
-impl DiagnosticReport {
-    pub fn worst(&self) -> DiagnosticStatus {
-        let mut worst = DiagnosticStatus::Pass;
-
-        for check in &self.checks {
-            match check.status {
-                DiagnosticStatus::Fail => return DiagnosticStatus::Fail,
-                DiagnosticStatus::Warn => worst = DiagnosticStatus::Warn,
-                DiagnosticStatus::Pass => {}
-            }
-        }
-
-        worst
-    }
-}
+impl DiagnosticReport {}
 
 fn check(label: &str, status: DiagnosticStatus, detail: impl Into<String>) -> DiagnosticCheck {
     DiagnosticCheck {
@@ -228,7 +214,10 @@ fn check_user_ltx(config: &AppConfig) -> DiagnosticCheck {
     let mo2_dir = config.expanded_gamma_dir();
     let nickname = steam_identity::effective_nickname(config);
     let candidates = steam_identity::user_ltx_candidates(&game_dir, mo2_dir.as_deref());
-    let existing: Vec<_> = candidates.into_iter().filter(|path| path.is_file()).collect();
+    let existing: Vec<_> = candidates
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect();
 
     if existing.is_empty() {
         return check(
@@ -256,7 +245,10 @@ fn check_user_ltx(config: &AppConfig) -> DiagnosticCheck {
         check(
             "user.ltx identity",
             DiagnosticStatus::Pass,
-            format!("{} file(s) already reflect the configured nickname.", existing.len()),
+            format!(
+                "{} file(s) already reflect the configured nickname.",
+                existing.len()
+            ),
         )
     } else {
         check(
@@ -316,7 +308,10 @@ fn check_steam_settings(config: &AppConfig) -> DiagnosticCheck {
         check(
             "steam_settings identity",
             DiagnosticStatus::Pass,
-            format!("{} director(y/ies) already reflect the configured nickname.", existing_dirs.len()),
+            format!(
+                "{} director(y/ies) already reflect the configured nickname.",
+                existing_dirs.len()
+            ),
         )
     } else {
         check(
@@ -333,7 +328,10 @@ fn check_steam_settings(config: &AppConfig) -> DiagnosticCheck {
 
 fn check_graphics_tooling() -> DiagnosticCheck {
     let vulkan_ok = fsutil::which("vulkaninfo").is_some()
-        || Path::new("/usr/share/vulkan/icd.d").read_dir().map(|mut entries| entries.next().is_some()).unwrap_or(false);
+        || Path::new("/usr/share/vulkan/icd.d")
+            .read_dir()
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
     let gamemode_ok = fsutil::tool_available("gamemoderun");
 
     match (vulkan_ok, gamemode_ok) {

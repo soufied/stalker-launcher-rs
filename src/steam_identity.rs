@@ -33,14 +33,12 @@ const STEAM_APPID_FILE_NAME: &str = "steam_appid.txt";
 const MO2_APPID_RELATIVE_DIRS: [&str; 1] = ["overwrite"];
 const USER_LTX_RELATIVE: [&str; 2] = ["appdata/user.ltx", "game/appdata/user.ltx"];
 const LEGACY_IDENTITY: &str = "steamuser";
-const NATIVE_STEAM_PATH_DEFAULT: &str = "$HOME/.local/share/Steam";
 const USER_REG_FILE_NAME: &str = "user.reg";
 
 #[derive(Debug, Clone, Default)]
 pub struct IdentitySyncReport {
     pub steam_appid_written: Vec<PathBuf>,
     pub steam_exe_stub_disabled: Option<PathBuf>,
-    pub steam_settings_updated: Vec<PathBuf>,
     pub user_ltx_updated: Vec<PathBuf>,
     pub warnings: Vec<String>,
 }
@@ -86,20 +84,6 @@ pub fn validate_nickname(nickname: &str) -> Vec<String> {
     problems
 }
 
-pub fn resolve_steam_path(config: &AppConfig) -> Option<PathBuf> {
-    if let Some(custom) = config.spacewar.custom_steam_path.as_deref() {
-        let expanded = expand_path(custom);
-        if expanded.is_dir() {
-            return Some(expanded);
-        }
-    }
-    let default_path = expand_path(Path::new(NATIVE_STEAM_PATH_DEFAULT));
-    if default_path.is_dir() {
-        return Some(default_path);
-    }
-    None
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SteamProcessScanResult {
     pub found: bool,
@@ -120,7 +104,11 @@ fn scan_proc_for_steam() -> SteamProcessScanResult {
         }
     };
     for entry in entries.flatten() {
-        let pid: u32 = match entry.file_name().to_str().and_then(|name| name.parse().ok()) {
+        let pid: u32 = match entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        {
             Some(pid) => pid,
             None => continue,
         };
@@ -152,10 +140,6 @@ fn scan_proc_for_steam() -> SteamProcessScanResult {
 #[cfg(not(target_os = "linux"))]
 fn scan_proc_for_steam() -> SteamProcessScanResult {
     SteamProcessScanResult::default()
-}
-
-pub fn is_steam_running_now() -> bool {
-    scan_proc_for_steam().found
 }
 
 pub fn is_steam_running_now_verbose(reporter: &Reporter) -> bool {
@@ -311,20 +295,15 @@ pub fn steam_appid_target_directories(
     targets.into_iter().collect()
 }
 
-fn write_and_verify_appid(
-    directory: &Path,
-    report: &mut IdentitySyncReport,
-    reporter: &Reporter,
-) {
+fn write_and_verify_appid(directory: &Path, report: &mut IdentitySyncReport, reporter: &Reporter) {
     if let Err(error) = fs::create_dir_all(directory) {
         reporter.warn(format!(
             "  [identity] IO error creating {}: {error}",
             directory.display()
         ));
-        report.warnings.push(format!(
-            "could not create {}: {error}",
-            directory.display()
-        ));
+        report
+            .warnings
+            .push(format!("could not create {}: {error}", directory.display()));
         return;
     }
     let target = directory.join(STEAM_APPID_FILE_NAME);
@@ -336,17 +315,20 @@ fn write_and_verify_appid(
             "  [identity] IO error writing {}: {error}",
             target.display()
         ));
-        report.warnings.push(format!(
-            "could not write {}: {error}",
-            target.display()
-        ));
+        report
+            .warnings
+            .push(format!("could not write {}: {error}", target.display()));
         return;
     }
     match fs::read(&target) {
         Ok(read_bytes) if read_bytes == bytes => {
             reporter.info(format!(
                 "  [identity] {} steam_appid.txt at {} (appid={}, verified)",
-                if already_present { "overwrote" } else { "wrote" },
+                if already_present {
+                    "overwrote"
+                } else {
+                    "wrote"
+                },
                 target.display(),
                 SPACEWAR_APPID
             ));
@@ -369,10 +351,9 @@ fn write_and_verify_appid(
                 "  [identity] could not read back {}: {error}",
                 target.display()
             ));
-            report.warnings.push(format!(
-                "could not verify {}: {error}",
-                target.display()
-            ));
+            report
+                .warnings
+                .push(format!("could not verify {}: {error}", target.display()));
         }
     }
 }
@@ -496,7 +477,7 @@ pub fn clean_poisoned_registry(wine_prefix: &Path, reporter: &Reporter) -> Resul
     if !original.contains("[Software\\\\Valve\\\\Steam]") {
         return Ok(());
     }
-    
+
     let mut new_lines = Vec::new();
     let mut in_steam_section = false;
     for line in original.lines() {
@@ -509,14 +490,16 @@ pub fn clean_poisoned_registry(wine_prefix: &Path, reporter: &Reporter) -> Resul
         }
     }
     let cleaned = new_lines.join("\n") + "\n";
-    
+
     let parent = path.parent().unwrap_or(wine_prefix);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(cleaned.as_bytes())?;
     tmp.as_file().sync_all()?;
     tmp.persist(&path).map_err(|e| e.error)?;
-    
-    reporter.info("  [identity] cleaned poisoned Steam registry keys to let Proton rebuild them".to_string());
+
+    reporter.info(
+        "  [identity] cleaned poisoned Steam registry keys to let Proton rebuild them".to_string(),
+    );
     Ok(())
 }
 
@@ -642,37 +625,57 @@ pub fn sync_all(config: &AppConfig, reporter: &Reporter) -> Result<IdentitySyncR
     })?;
     let mo2_dir = resolve_mo2_dir(config);
     let nickname = effective_nickname(config);
-    
-    reporter.info(format!("[+] Syncing Steam Spacewar identity as \"{nickname}\""));
-    reporter.info(format!("  [identity] game directory: {}", game_dir.display()));
-    reporter.info(format!("  [identity] wine prefix: {}", wine_prefix.display()));
-    
+
+    reporter.info(format!(
+        "[+] Syncing Steam Spacewar identity as \"{nickname}\""
+    ));
+    reporter.info(format!(
+        "  [identity] game directory: {}",
+        game_dir.display()
+    ));
+    reporter.info(format!(
+        "  [identity] wine prefix: {}",
+        wine_prefix.display()
+    ));
+
     let executable_dirs = crate::runner::resolved_executable_directories(config);
-    
-    write_steam_appid(&game_dir, mo2_dir.as_deref(), &executable_dirs, &mut report, reporter)?;
+
+    write_steam_appid(
+        &game_dir,
+        mo2_dir.as_deref(),
+        &executable_dirs,
+        &mut report,
+        reporter,
+    )?;
     disable_goldberg_steam_stub(&wine_prefix, &game_dir, &mut report, reporter)?;
-    
+
     reporter.info(
         "  [identity] real Spacewar mode is active, delegating Steam registry bridge entirely to Proton/umu-run"
             .to_string(),
     );
-    
+
     clean_poisoned_registry(&wine_prefix, reporter).unwrap_or_else(|e| {
         reporter.warn(format!("  [identity] failed to clean registry: {e}"));
     });
-    
-    sync_user_ltx(&game_dir, mo2_dir.as_deref(), &nickname, &mut report, reporter)?;
+
+    sync_user_ltx(
+        &game_dir,
+        mo2_dir.as_deref(),
+        &nickname,
+        &mut report,
+        reporter,
+    )?;
     ensure_dotnet_temp_dir(&wine_prefix)?;
-    
+
     for warning in &report.warnings {
         reporter.warn(format!("  ! {warning}"));
     }
-    
+
     reporter.info(format!(
         "[*] Steam identity sync complete: {} appid file(s), {} user.ltx file(s)",
         report.steam_appid_written.len(),
         report.user_ltx_updated.len()
     ));
-    
+
     Ok(report)
 }

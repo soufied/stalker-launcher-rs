@@ -95,13 +95,6 @@ impl UserLtx {
         Ok(ltx)
     }
 
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.content.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
-            LtxValue::Plain(s) => Some(s.as_str()),
-            LtxValue::Bind(_) => None,
-        })
-    }
-
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
         let value = value.into();
         if let Some(entry) = self.content.iter_mut().find(|(k, _)| k == key) {
@@ -127,10 +120,6 @@ impl UserLtx {
         self.bind_table("bind")
     }
 
-    pub fn bind_sec(&mut self) -> &mut BindTable {
-        self.bind_table("bind_sec")
-    }
-
     pub fn load(&mut self, file: PathBuf) -> Result<()> {
         let text = std::fs::read_to_string(&file)?;
 
@@ -153,7 +142,11 @@ impl UserLtx {
 
             if key.contains("bind") {
                 let sub_key = args.first().copied().unwrap_or("");
-                let sub_value = if args.len() > 1 { args[1..].join(" ") } else { String::new() };
+                let sub_value = if args.len() > 1 {
+                    args[1..].join(" ")
+                } else {
+                    String::new()
+                };
                 self.bind_table(key).set(sub_key, sub_value);
             } else {
                 self.set(key, args.join(" "));

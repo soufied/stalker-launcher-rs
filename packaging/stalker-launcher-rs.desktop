@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=STALKER Launcher
+GenericName=Anomaly and GAMMA launcher
+Comment=Manage and launch S.T.A.L.K.E.R. Anomaly, GAMMA and custom builds
+Exec=stalker-launcher-rs
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=stalker;anomaly;gamma;wine;proton;

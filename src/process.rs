@@ -23,9 +23,8 @@ pub const RUNNER_NEEDLES: [&str; 3] = ["umu-run", "wineserver", "winedevice"];
 const NATIVE_STEAM_BINARY: &str = "steam";
 const GRACE_PERIOD_ATTEMPTS: u32 = 12;
 const GRACE_PERIOD_DELAY: Duration = Duration::from_millis(250);
-const CLK_TCK_ASSUMED: u64 = 100;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProcessCategory {
     Game,
     ModOrganizer,
@@ -76,7 +75,6 @@ pub struct AdoptedProcess {
     pub category: ProcessCategory,
     pub pgid: Option<u32>,
     pub memory_bytes: Option<u64>,
-    pub run_time_secs: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -129,32 +127,8 @@ impl ProcessRegistry {
                 category,
                 pgid: process_stat_fields(pid).map(|(pgrp, _)| pgrp),
                 memory_bytes: process_memory_bytes(pid),
-                run_time_secs: process_stat_fields(pid)
-                    .and_then(|(_, starttime)| run_time_secs(starttime)),
             },
         );
-    }
-}
-
-impl ProcessCategory {
-    fn discriminant(&self) -> u8 {
-        match self {
-            ProcessCategory::Game => 0,
-            ProcessCategory::ModOrganizer => 1,
-            ProcessCategory::RunnerWrapper => 2,
-        }
-    }
-}
-
-impl PartialOrd for ProcessCategory {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ProcessCategory {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.discriminant().cmp(&other.discriminant())
     }
 }
 
@@ -228,24 +202,6 @@ fn process_memory_bytes(_pid: u32) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn uptime_secs() -> Option<u64> {
-    let raw = fs::read_to_string("/proc/uptime").ok()?;
-    let first = raw.split_whitespace().next()?;
-    first.parse::<f64>().ok().map(|value| value as u64)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn uptime_secs() -> Option<u64> {
-    None
-}
-
-fn run_time_secs(starttime_ticks: u64) -> Option<u64> {
-    let uptime = uptime_secs()?;
-    let started_at = starttime_ticks / CLK_TCK_ASSUMED;
-    Some(uptime.saturating_sub(started_at))
-}
-
-#[cfg(target_os = "linux")]
 fn wine_prefix_for_pid(pid: u32) -> Option<PathBuf> {
     let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
     for entry in raw.split(|byte| *byte == 0) {
@@ -276,7 +232,11 @@ pub fn scan_once() -> (Vec<AdoptedProcess>, bool) {
     };
 
     for entry in entries.flatten() {
-        let pid: u32 = match entry.file_name().to_str().and_then(|name| name.parse().ok()) {
+        let pid: u32 = match entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        {
             Some(pid) => pid,
             None => continue,
         };
@@ -304,9 +264,7 @@ pub fn scan_once() -> (Vec<AdoptedProcess>, bool) {
         };
 
         let name = if basename.is_empty() { comm } else { basename };
-        let (pgid, starttime) = process_stat_fields(pid)
-            .map(|(pgrp, starttime)| (Some(pgrp), Some(starttime)))
-            .unwrap_or((None, None));
+        let pgid = process_stat_fields(pid).map(|(pgrp, _)| pgrp);
 
         found.push(AdoptedProcess {
             pid,
@@ -314,7 +272,6 @@ pub fn scan_once() -> (Vec<AdoptedProcess>, bool) {
             category,
             pgid,
             memory_bytes: process_memory_bytes(pid),
-            run_time_secs: starttime.and_then(run_time_secs),
         });
     }
 
@@ -322,9 +279,71 @@ pub fn scan_once() -> (Vec<AdoptedProcess>, bool) {
     (found, steam_running)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn scan_once() -> (Vec<AdoptedProcess>, bool) {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let own = std::process::id();
+    let mut found = Vec::new();
+    let mut steam_running = false;
+
+    let output = match Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return (found, steam_running),
+    };
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let fields: Vec<&str> = line
+            .split("\",\"")
+            .map(|field| field.trim_matches('"'))
+            .collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let name = fields[0].to_string();
+        let pid: u32 = match fields[1].parse() {
+            Ok(pid) => pid,
+            Err(_) => continue,
+        };
+        if pid == own || pid <= 4 {
+            continue;
+        }
+        let stem = name.to_lowercase().trim_end_matches(".exe").to_string();
+        if stem == NATIVE_STEAM_BINARY {
+            steam_running = true;
+            continue;
+        }
+        let Some(category) = ProcessCategory::classify(&stem, &stem) else {
+            continue;
+        };
+        found.push(AdoptedProcess {
+            pid,
+            name,
+            category,
+            pgid: None,
+            memory_bytes: parse_tasklist_memory(fields[4]),
+        });
+    }
+
+    found.sort_by(|a, b| (a.category, a.pid).cmp(&(b.category, b.pid)));
+    (found, steam_running)
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 pub fn scan_once() -> (Vec<AdoptedProcess>, bool) {
     (Vec::new(), false)
+}
+
+#[cfg(windows)]
+fn parse_tasklist_memory(value: &str) -> Option<u64> {
+    let digits: String = value.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok().map(|kilobytes| kilobytes * 1024)
 }
 
 pub fn spawn_background_scanner(
@@ -340,6 +359,25 @@ pub fn spawn_background_scanner(
     })
 }
 
+#[cfg(windows)]
+fn send_signal(signal: &str, pid: i32) -> bool {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut command = Command::new("taskkill");
+    command.arg("/PID").arg(pid.to_string());
+    if signal == "KILL" {
+        command.arg("/F");
+    }
+    command
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
 fn send_signal(signal: &str, pid: i32) -> bool {
     Command::new("kill")
         .arg(format!("-{signal}"))

@@ -21,17 +21,18 @@ pub enum ModEntry {
 }
 
 impl ModEntry {
-    pub fn info(&self) -> &ModInfo {
-        match self {
-            ModEntry::Separator(installer) => installer.info(),
-            ModEntry::Default(installer) => installer.info(),
-        }
-    }
-
+    #[cfg(test)]
     pub fn downloader(&self) -> Option<&Downloader> {
         match self {
             ModEntry::Separator(installer) => installer.base().downloader(),
             ModEntry::Default(installer) => installer.base().downloader(),
+        }
+    }
+
+    pub fn info(&self) -> &ModInfo {
+        match self {
+            ModEntry::Separator(installer) => installer.info(),
+            ModEntry::Default(installer) => installer.info(),
         }
     }
 
@@ -42,7 +43,12 @@ impl ModEntry {
         }
     }
 
-    pub async fn download(&mut self, to: &Path, use_cached: bool, reporter: &Reporter) -> Result<()> {
+    pub async fn download(
+        &mut self,
+        to: &Path,
+        use_cached: bool,
+        reporter: &Reporter,
+    ) -> Result<()> {
         match self {
             ModEntry::Separator(_) => Ok(()),
             ModEntry::Default(installer) => installer
@@ -112,7 +118,9 @@ fn parse_modpack_maker_line(line: &str) -> Option<ModInfo> {
     };
 
     Some(ModInfo {
-        author: fields[2].trim_matches(|c: char| c == '-' || c == ' ').to_string(),
+        author: fields[2]
+            .trim_matches(|c: char| c == '-' || c == ' ')
+            .to_string(),
         name: format!("{}{}", fields[3], fields[2]),
         title: fields[3].trim().to_string(),
         url: fields[0].to_string(),
@@ -137,7 +145,10 @@ where
 }
 
 pub fn read_mod_maker(mod_path: &Path, reporter: &Reporter) -> Result<Vec<ModEntry>> {
-    reporter.info(format!("[+] Reading mod definition from {} ...", mod_path.display()));
+    reporter.info(format!(
+        "[+] Reading mod definition from {} ...",
+        mod_path.display()
+    ));
 
     let modlist_text = read_text(&mod_path.join("modlist.txt"))?;
     let mut names: Vec<String> = Vec::new();
@@ -166,13 +177,17 @@ pub fn read_mod_maker(mod_path: &Path, reporter: &Reporter) -> Result<Vec<ModEnt
     let mut matched: Vec<Option<ModInfo>> = vec![None; names.len()];
 
     for (index, name) in names.iter().enumerate() {
-        if let Some(info) = take_matching(&mut modmaker, name, |maker| name.contains(maker.name.as_str())) {
+        if let Some(info) = take_matching(&mut modmaker, name, |maker| {
+            name.contains(maker.name.as_str())
+        }) {
             matched[index] = Some(info);
         }
     }
 
     for (index, name) in names.iter().enumerate() {
-        if let Some(info) = take_matching(&mut modmaker, name, |maker| name.contains(maker.title.as_str())) {
+        if let Some(info) = take_matching(&mut modmaker, name, |maker| {
+            name.contains(maker.title.as_str())
+        }) {
             matched[index] = Some(info);
         }
     }
@@ -269,10 +284,15 @@ mod tests {
             info.url,
             "https://github.com/Grokitach/gamma_loading_screens/archive/refs/heads/main.zip"
         );
-        assert_eq!(info.iurl, "https://github.com/Grokitach/gamma_loading_screens");
+        assert_eq!(
+            info.iurl,
+            "https://github.com/Grokitach/gamma_loading_screens"
+        );
         assert_eq!(
             info.subdirs,
-            Some(vec!["gamma_loading_screens-main/CS Eden's GAMMA Loading Screens".to_string()])
+            Some(vec![
+                "gamma_loading_screens-main/CS Eden's GAMMA Loading Screens".to_string()
+            ])
         );
         assert_eq!(
             info.args,
@@ -287,7 +307,10 @@ mod tests {
     #[test]
     fn parses_multiple_subdirs() {
         let entries = read_mod_maker(&fixture_dir(), &reporter()).unwrap();
-        let entry = find(&entries, "71- Weapons Reanimation and Rebalance - Blindside");
+        let entry = find(
+            &entries,
+            "71- Weapons Reanimation and Rebalance - Blindside",
+        );
 
         assert_eq!(
             entry.info().subdirs,
@@ -311,7 +334,10 @@ mod tests {
             info.iurl,
             "https://www.moddb.com/mods/stalker-anomaly/addons/groks-stash-overhaul-redux"
         );
-        assert_eq!(info.subdirs, Some(vec!["00. Grok's Stash Overhaul".to_string()]));
+        assert_eq!(
+            info.subdirs,
+            Some(vec!["00. Grok's Stash Overhaul".to_string()])
+        );
         assert!(matches!(entry.downloader(), Some(Downloader::ModDb(_))));
     }
 
@@ -329,7 +355,10 @@ mod tests {
         let entry = find(&entries, "18- Ambient Music Pack - Wojach");
 
         assert_eq!(entry.info().iurl, "");
-        assert_eq!(entry.info().subdirs, Some(vec!["00 MAIN FILES".to_string()]));
+        assert_eq!(
+            entry.info().subdirs,
+            Some(vec!["00 MAIN FILES".to_string()])
+        );
     }
 
     #[test]

@@ -30,10 +30,22 @@ pub struct DownloadProgress {
 pub enum TaskEvent {
     Log(LogEntry),
     Progress(DownloadProgress),
-    TaskStarted { id: String, label: String },
-    TaskFinished { id: String, error: Option<String> },
-    OverallProgress { current: usize, total: usize, label: String },
-    JobFinished { success: bool },
+    TaskStarted {
+        id: String,
+        label: String,
+    },
+    TaskFinished {
+        id: String,
+        error: Option<String>,
+    },
+    OverallProgress {
+        current: usize,
+        total: usize,
+        label: String,
+    },
+    JobFinished {
+        success: bool,
+    },
     ProcessStateChanged(Option<String>),
 }
 

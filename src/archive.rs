@@ -188,8 +188,11 @@ fn extract_rar(archive: &Path, dest: &Path) -> Result<()> {
     let archive_str = archive.to_string_lossy().to_string();
     let dest_str = format!("{}{}", dest.to_string_lossy(), std::path::MAIN_SEPARATOR);
 
-    if let Ok(output) = run_external("unrar", &["x", "-y", "-o+", &archive_str, &dest_str], archive)
-    {
+    if let Ok(output) = run_external(
+        "unrar",
+        &["x", "-y", "-o+", &archive_str, &dest_str],
+        archive,
+    ) {
         if output.status.success() {
             return Ok(());
         }
@@ -269,7 +272,10 @@ mod tests {
     #[test]
     fn traversal_entries_are_refused() {
         assert_eq!(entry_target("../../etc/passwd"), EntryTarget::Unsafe);
-        assert_eq!(entry_target("gamedata/../../escape.ltx"), EntryTarget::Unsafe);
+        assert_eq!(
+            entry_target("gamedata/../../escape.ltx"),
+            EntryTarget::Unsafe
+        );
     }
 
     #[test]
