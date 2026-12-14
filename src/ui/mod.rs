@@ -3037,8 +3037,8 @@ fn build_stand(plan: &StandPlan, reporter: &Reporter) -> Result<(), String> {
         mirror_mo2(gamma, &plan.stand_dir, reporter)?;
     }
 
-    install_coop_mod(&coop_bytes, COOP_CORE_PART, stand_profile::CORE_MOD, &mods_dir, reporter)?;
-    install_coop_mod(&coop_bytes, COOP_GAMMA_PART, stand_profile::GAMMA_MOD, &mods_dir, reporter)?;
+    install_coop_mod(&coop_bytes, COOP_CORE_PART, crate::stand_profile::CORE_MOD, &mods_dir, reporter)?;
+    install_coop_mod(&coop_bytes, COOP_GAMMA_PART, crate::stand_profile::GAMMA_MOD, &mods_dir, reporter)?;
 
     let engine_files = extract_part(&coop_bytes, ENGINE_PART_DIR, &plan.stand_dir)?;
     reporter.info(format!(
