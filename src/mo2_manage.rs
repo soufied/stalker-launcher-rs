@@ -140,32 +140,48 @@ pub fn modlist_lines(text: &str, expect_coop: bool) -> Vec<String> {
     lines
 }
 
-pub fn mo2_running() -> bool {
+pub fn mo2_processes() -> Vec<String> {
     #[cfg(unix)]
     {
         let Ok(entries) = fs::read_dir("/proc") else {
-            return false;
+            return Vec::new();
         };
-        entries.filter_map(|entry| entry.ok()).any(|entry| {
-            let numeric = entry
-                .file_name()
-                .to_string_lossy()
-                .chars()
-                .all(|c| c.is_ascii_digit());
-            numeric
-                && fs::read(entry.path().join("cmdline"))
-                    .map(|raw| {
-                        String::from_utf8_lossy(&raw)
-                            .to_ascii_lowercase()
-                            .contains("modorganizer.exe")
-                    })
+        let mut found = Vec::new();
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let pid = entry.file_name().to_string_lossy().to_string();
+            if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = raw
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).to_string())
+                .collect();
+            let is_mo2 = args.iter().any(|arg| {
+                arg.replace('\\', "/")
+                    .rsplit('/')
+                    .next()
+                    .map(|file| file.eq_ignore_ascii_case("ModOrganizer.exe"))
                     .unwrap_or(false)
-        })
+            });
+            if is_mo2 {
+                let command: String = args.join(" ").chars().take(160).collect();
+                found.push(format!("pid {pid}: {command}"));
+            }
+        }
+        found
     }
     #[cfg(not(unix))]
     {
-        false
+        Vec::new()
     }
+}
+
+pub fn mo2_running() -> bool {
+    !mo2_processes().is_empty()
 }
 
 pub fn preflight(exe: &Path, game: &Path, shortcut: Option<&str>, expect_coop: bool) -> Check {
@@ -236,8 +252,12 @@ pub fn preflight(exe: &Path, game: &Path, shortcut: Option<&str>, expect_coop: b
         None => lines.push("[-] No active profile with modlist.txt was found".to_string()),
     }
 
-    if mo2_running() {
-        lines.push("[-] Mod Organizer 2 is running: close it before the launcher changes its files".to_string());
+    let processes = mo2_processes();
+    if !processes.is_empty() {
+        lines.push("[-] Mod Organizer 2 process(es) found, close MO2 or stop the stale Wine process:".to_string());
+        for process in processes {
+            lines.push(format!("    {process}"));
+        }
     }
     Check { lines, blocking }
 }

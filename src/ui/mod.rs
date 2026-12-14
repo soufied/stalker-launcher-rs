@@ -899,6 +899,7 @@ impl LauncherApp {
         };
         if mo2_manage::mo2_running() {
             self.log("[!] Mod Organizer 2 is running, close it before changing its files");
+            self.log_mo2_processes();
             return;
         }
         let is_stand = self
@@ -922,6 +923,7 @@ impl LauncherApp {
         };
         if mo2_manage::mo2_running() {
             self.log("[!] Mod Organizer 2 is running, close it before changing its profile");
+            self.log_mo2_processes();
             return;
         }
         let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
@@ -941,6 +943,7 @@ impl LauncherApp {
         if apply {
             if mo2_manage::mo2_running() {
                 self.log("[!] Mod Organizer 2 is running, close it before syncing");
+                self.log_mo2_processes();
                 return;
             }
             if self.sync_checked.as_deref() != Some(self.sync_text.as_str()) {
@@ -992,6 +995,7 @@ impl LauncherApp {
         };
         if mo2_manage::mo2_running() {
             self.log("[!] Mod Organizer 2 is running, close it before restoring your list");
+            self.log_mo2_processes();
             return;
         }
         let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
@@ -1015,6 +1019,12 @@ impl LauncherApp {
                 self.refresh_mo2_report();
             }
             Err(error) => self.log(format!("[!] {error}")),
+        }
+    }
+
+    fn log_mo2_processes(&mut self) {
+        for process in mo2_manage::mo2_processes() {
+            self.log(format!("  [mo2] running: {process}"));
         }
     }
 
@@ -1265,6 +1275,7 @@ impl LauncherApp {
         }
         if mo2_manage::mo2_running() {
             self.log("[!] Mod Organizer 2 is running, close it before building the RayLink stand");
+            self.log_mo2_processes();
             return;
         }
         let Some(id) = self.detail_id.clone() else {
@@ -2017,12 +2028,14 @@ impl LauncherApp {
                     ui.separator();
                     section_title(ui, "RayLink sync (for Clients: make your mods match the host)");
                     ui.weak("Paste the host's modlist.txt below. Check Sync compares it with your list. Sync Now turns mods on or off to match, after a backup. Mods are never removed. Revert Sync restores the last backup.");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.sync_text)
-                            .desired_rows(8)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Paste the host's modlist.txt here (lines start with + or -)"),
-                    );
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.sync_text)
+                                .desired_rows(8)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Paste the host's modlist.txt here (lines start with + or -)"),
+                        );
+                    });
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!busy, egui::Button::new("Check Sync")).clicked() {
                             sync_check = true;
