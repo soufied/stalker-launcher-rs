@@ -9,6 +9,8 @@ mod fsutil;
 mod hash;
 mod instances;
 mod mo2;
+mod mo2_manage;
+mod mo2_sync;
 mod mods;
 mod process;
 mod report;

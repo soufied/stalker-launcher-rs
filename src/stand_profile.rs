@@ -6,7 +6,7 @@ pub const CORE_MOD: &str = "Anomaly Coop - Core";
 pub const GAMMA_MOD: &str = "Anomaly Coop - Gamma";
 pub const ENGINE_MOD: &str = "Anomaly Coop - Engine";
 const COOP_HIGHEST_FIRST: [&str; 2] = [GAMMA_MOD, CORE_MOD];
-const DISABLED_IN_COOP: [&str; 3] = [
+pub const DISABLED_IN_COOP: [&str; 3] = [
     "G.A.M.M.A. YACS no quit",
     "338- Soulslike Gamemode - Jabbers",
     "208- Ironman Roguelite (for easier ironman lovers) - Jabbers",
@@ -21,7 +21,7 @@ fn profile_name(modlist: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn find_modlist(stand: &Path) -> Option<PathBuf> {
+pub fn find_modlist(stand: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = fs::read_dir(stand.join("profiles"))
         .ok()?
         .filter_map(|entry| entry.ok())

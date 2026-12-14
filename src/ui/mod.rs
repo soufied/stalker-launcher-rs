@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::instances::{self, InstanceEntry, InstanceIndex, InstanceKind};
 use crate::report::{DownloadProgress, LogLevel, Reporter, TaskEvent};
 use crate::runtimes;
+use crate::mo2_manage;
+use crate::mo2_sync;
 use std::collections::VecDeque;
 use crate::runner::{JobControl, JobHandle};
 use crate::tray::{TrayCommand, TrayHandle};
@@ -65,13 +67,25 @@ impl JobKind {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchTarget {
     Mo2,
     AnomalyLauncher,
     Game,
     ModdedGame,
     Stand,
+}
+
+impl LaunchTarget {
+    fn label(self) -> &'static str {
+        match self {
+            LaunchTarget::Mo2 => "Mod Organizer 2",
+            LaunchTarget::AnomalyLauncher => "Anomaly Launcher",
+            LaunchTarget::Game => "Anomaly (DX11)",
+            LaunchTarget::ModdedGame => "Modded game (MO2)",
+            LaunchTarget::Stand => "RayLink co-op",
+        }
+    }
 }
 
 struct Preset {
@@ -418,6 +432,10 @@ pub struct LauncherApp {
     new_preset: usize,
     new_base: Option<String>,
     stand_ready: bool,
+    mo2_lines: Vec<String>,
+    sync_text: String,
+    sync_report: Vec<String>,
+    sync_checked: Option<String>,
     create_error: Option<String>,
     pending_delete: Option<String>,
     detail_id: Option<String>,
@@ -623,6 +641,10 @@ impl LauncherApp {
             new_preset: 2,
             new_base: None,
             stand_ready: false,
+            mo2_lines: Vec::new(),
+            sync_text: String::new(),
+            sync_report: Vec::new(),
+            sync_checked: None,
             create_error: None,
             pending_delete: None,
             detail_id: None,
@@ -672,7 +694,8 @@ impl LauncherApp {
         config.anomaly_path = base.anomaly_path;
         config.gamma_path = base.gamma_path;
         config.cache_path = base.cache_path;
-        config.runner.mo2_executable = base.runner.mo2_executable;
+        let deadair = self.index.find(id).is_some_and(|entry| entry.deadair);
+        config.runner.mo2_executable = if deadair { base.runner.mo2_executable } else { None };
         config.runner.launcher_executable = base.runner.launcher_executable;
         config.runner.game_executable = base.runner.game_executable;
         pin_stand_runner(&mut config, id);
@@ -805,6 +828,7 @@ impl LauncherApp {
         self.detail_id = Some(id);
         self.view = View::Instance;
         self.persist();
+        self.refresh_mo2_report();
     }
 
     fn save_form(&mut self) {
@@ -837,6 +861,160 @@ impl LauncherApp {
             stand_dir_for(config, id)
         } else {
             config.anomaly_path.as_deref().map(expand_path)
+        }
+    }
+
+    fn refresh_mo2_report(&mut self) {
+        let Some(id) = self.detail_id.clone() else {
+            self.mo2_lines.clear();
+            return;
+        };
+        let is_stand = self
+            .index
+            .find(&id)
+            .is_some_and(|entry| entry.base.is_some() && !entry.deadair);
+        let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
+        let shortcut = if is_stand {
+            RAYLINK_SHORTCUT_TITLE.to_string()
+        } else {
+            config.runner.effective_mo2_shortcut_title().to_string()
+        };
+        self.mo2_lines = match mo2_locations(&config, is_stand) {
+            Some((root, game)) => {
+                mo2_manage::preflight(
+                    &root.join("ModOrganizer.exe"),
+                    &game,
+                    Some(shortcut.as_str()),
+                    is_stand,
+                )
+                .lines
+            }
+            None => vec!["[-] Mod Organizer 2 is not set up for this instance".to_string()],
+        };
+    }
+
+    fn fix_mo2_paths(&mut self) {
+        let Some(id) = self.detail_id.clone() else {
+            return;
+        };
+        if mo2_manage::mo2_running() {
+            self.log("[!] Mod Organizer 2 is running, close it before changing its files");
+            return;
+        }
+        let is_stand = self
+            .index
+            .find(&id)
+            .is_some_and(|entry| entry.base.is_some() && !entry.deadair);
+        let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
+        let Some((root, game)) = mo2_locations(&config, is_stand) else {
+            self.log("[!] Mod Organizer 2 is not set up for this instance");
+            return;
+        };
+        match mo2_manage::fix_paths(&root, &game) {
+            Ok(()) => self.log("[+] Mod Organizer 2 paths written, ModOrganizer.ini.bak was kept"),
+            Err(error) => self.log(format!("[!] {error}")),
+        }
+    }
+
+    fn enable_raylink_mods(&mut self) {
+        let Some(id) = self.detail_id.clone() else {
+            return;
+        };
+        if mo2_manage::mo2_running() {
+            self.log("[!] Mod Organizer 2 is running, close it before changing its profile");
+            return;
+        }
+        let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
+        let Some(stand) = stand_dir_for(&config, &id) else {
+            self.log("[!] could not find the RayLink stand folder");
+            return;
+        };
+        for line in collect_detached(|reporter| crate::stand_profile::enable_coop_mods(&stand, reporter)) {
+            self.log(line);
+        }
+    }
+
+    fn run_sync(&mut self, apply: bool) {
+        let Some(id) = self.detail_id.clone() else {
+            return;
+        };
+        if apply {
+            if mo2_manage::mo2_running() {
+                self.log("[!] Mod Organizer 2 is running, close it before syncing");
+                return;
+            }
+            if self.sync_checked.as_deref() != Some(self.sync_text.as_str()) {
+                self.log("[!] press Check Sync first with this exact list, then Sync Now");
+                return;
+            }
+        }
+        let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
+        let Some(stand) = stand_dir_for(&config, &id) else {
+            self.log("[!] could not find the RayLink stand folder");
+            return;
+        };
+        let Some(modlist) = crate::stand_profile::find_modlist(&stand) else {
+            self.log("[!] no profile modlist.txt in the RayLink stand");
+            return;
+        };
+        let installed = |name: &str| stand.join("mods").join(name).is_dir();
+        let result = if apply {
+            mo2_sync::sync_now(&modlist, &self.sync_text, &installed)
+        } else {
+            mo2_sync::check_sync(&modlist, &self.sync_text, &installed)
+        };
+        match result {
+            Ok(lines) => {
+                for line in &lines {
+                    self.log(line.clone());
+                }
+                self.sync_report = lines;
+                if apply {
+                    self.sync_checked = None;
+                    self.refresh_mo2_report();
+                } else {
+                    self.sync_checked = Some(self.sync_text.clone());
+                }
+            }
+            Err(error) => {
+                self.log(format!("[!] {error}"));
+                self.sync_report = vec![format!("[!] {error}")];
+                if !apply {
+                    self.sync_checked = None;
+                }
+            }
+        }
+    }
+
+    fn run_revert(&mut self) {
+        let Some(id) = self.detail_id.clone() else {
+            return;
+        };
+        if mo2_manage::mo2_running() {
+            self.log("[!] Mod Organizer 2 is running, close it before restoring your list");
+            return;
+        }
+        let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
+        let Some(stand) = stand_dir_for(&config, &id) else {
+            self.log("[!] could not find the RayLink stand folder");
+            return;
+        };
+        let Some(modlist) = crate::stand_profile::find_modlist(&stand) else {
+            self.log("[!] no profile modlist.txt in the RayLink stand");
+            return;
+        };
+        match mo2_sync::revert(&modlist) {
+            Ok(backup) => {
+                let line = format!(
+                    "[+] Your list was restored from {} (that backup is now marked .restored)",
+                    backup.display()
+                );
+                self.log(line.clone());
+                self.sync_report = vec![line];
+                self.sync_checked = None;
+                self.refresh_mo2_report();
+            }
+            Err(error) => self.log(format!("[!] {error}")),
         }
     }
 
@@ -1083,6 +1261,10 @@ impl LauncherApp {
     fn start_stand_build(&mut self) {
         if self.running.is_some() {
             self.log("[!] another job is already running");
+            return;
+        }
+        if mo2_manage::mo2_running() {
+            self.log("[!] Mod Organizer 2 is running, close it before building the RayLink stand");
             return;
         }
         let Some(id) = self.detail_id.clone() else {
@@ -1571,6 +1753,14 @@ impl LauncherApp {
         let mut build_stand = false;
         let mut install_deadair = false;
         let mut run_check = false;
+        let mut check_mo2 = false;
+        let mut fix_mo2 = false;
+        let mut enable_coop = false;
+        let mut sync_check = false;
+        let mut sync_apply = false;
+        let mut sync_revert = false;
+        let mo2_lines = self.mo2_lines.clone();
+        let sync_report = self.sync_report.clone();
         let mut launch: Option<LaunchTarget> = None;
 
         ui.add_space(16.0);
@@ -1687,6 +1877,34 @@ impl LauncherApp {
 
                 ui.add_space(16.0);
                 ui.separator();
+                section_title(ui, "Mod Organizer 2");
+                if mo2_lines.is_empty() {
+                    ui.weak("Nothing checked yet.");
+                }
+                for line in &mo2_lines {
+                    ui.label(line.as_str());
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Check MO2").clicked() {
+                        check_mo2 = true;
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Fix MO2 paths"))
+                        .clicked()
+                    {
+                        fix_mo2 = true;
+                    }
+                    if base_label.is_some()
+                        && ui
+                            .add_enabled(!busy, egui::Button::new("Enable RayLink mods"))
+                            .clicked()
+                    {
+                        enable_coop = true;
+                    }
+                });
+
+                ui.add_space(16.0);
+                ui.separator();
                 section_title(ui, "Running");
                 if processes.is_empty() {
                     ui.weak("Nothing is running for this instance.");
@@ -1794,6 +2012,36 @@ impl LauncherApp {
                 }
                 ui.add_space(8.0);
                 ui.weak("Progress and output are shown at the bottom and in Logs.");
+                if base_label.is_some() {
+                    ui.add_space(16.0);
+                    ui.separator();
+                    section_title(ui, "RayLink sync (for Clients: make your mods match the host)");
+                    ui.weak("Paste the host's modlist.txt below. Check Sync compares it with your list. Sync Now turns mods on or off to match, after a backup. Mods are never removed. Revert Sync restores the last backup.");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.sync_text)
+                            .desired_rows(8)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Paste the host's modlist.txt here (lines start with + or -)"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy, egui::Button::new("Check Sync")).clicked() {
+                            sync_check = true;
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("Sync Now")).clicked() {
+                            sync_apply = true;
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("Revert Sync")).clicked() {
+                            sync_revert = true;
+                        }
+                    });
+                    if !sync_report.is_empty() {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for line in &sync_report {
+                                ui.label(line.as_str());
+                            }
+                        });
+                    }
+                }
                 ui.add_space(16.0);
             });
 
@@ -1811,6 +2059,24 @@ impl LauncherApp {
         }
         if run_check {
             self.log_preflight();
+        }
+        if fix_mo2 {
+            self.fix_mo2_paths();
+        }
+        if enable_coop {
+            self.enable_raylink_mods();
+        }
+        if sync_check {
+            self.run_sync(false);
+        }
+        if sync_apply {
+            self.run_sync(true);
+        }
+        if sync_revert {
+            self.run_revert();
+        }
+        if check_mo2 || fix_mo2 || enable_coop {
+            self.refresh_mo2_report();
         }
         if build_stand {
             self.start_stand_build();
@@ -2348,6 +2614,32 @@ impl eframe::App for LauncherApp {
     }
 }
 
+fn mo2_locations(config: &AppConfig, is_stand: bool) -> Option<(PathBuf, PathBuf)> {
+    let exe = config.runner.mo2_executable.as_deref().map(expand_path)?;
+    let root = exe.parent()?.to_path_buf();
+    let game = if is_stand {
+        root.clone()
+    } else {
+        config.expanded_anomaly_dir().unwrap_or_else(|| root.clone())
+    };
+    Some((root, game))
+}
+
+fn collect_detached(action: impl FnOnce(&Reporter) -> std::result::Result<(), String>) -> Vec<String> {
+    let (tx, rx) = mpsc::channel::<TaskEvent>();
+    let reporter = Reporter::detached(tx);
+    if let Err(error) = action(&reporter) {
+        reporter.error(format!("[!] {error}"));
+    }
+    drop(reporter);
+    rx.try_iter()
+        .filter_map(|event| match event {
+            TaskEvent::Log(entry) => Some(entry.message),
+            _ => None,
+        })
+        .collect()
+}
+
 fn run_launch(
     config: AppConfig,
     id: String,
@@ -2416,6 +2708,33 @@ fn run_launch(
     for line in runtimes::preflight(&config, Some(exe.as_path())) {
         let severity = classify(&line);
         let _ = tx.send(LaunchEvent::Log(severity, line));
+    }
+    if matches!(target, LaunchTarget::Mo2 | LaunchTarget::ModdedGame | LaunchTarget::Stand) {
+        let is_stand = target == LaunchTarget::Stand;
+        let shortcut: Option<String> = match target {
+            LaunchTarget::ModdedGame => Some(config.runner.effective_mo2_shortcut_title().to_string()),
+            LaunchTarget::Stand => Some(RAYLINK_SHORTCUT_TITLE.to_string()),
+            _ => None,
+        };
+        let Some((_, game)) = mo2_locations(&config, is_stand) else {
+            let _ = tx.send(LaunchEvent::Failed(format!(
+                "{}: Mod Organizer 2 is not set up for this instance",
+                target.label()
+            )));
+            return;
+        };
+        let check = mo2_manage::preflight(&exe, &game, shortcut.as_deref(), is_stand);
+        for line in check.lines {
+            let severity = classify(&line);
+            let _ = tx.send(LaunchEvent::Log(severity, line));
+        }
+        if check.blocking {
+            let _ = tx.send(LaunchEvent::Failed(format!(
+                "{}: Mod Organizer 2 cannot start it, see the messages above",
+                target.label()
+            )));
+            return;
+        }
     }
     let mut command = build_command(&config, &exe, game_id, &args);
     match command.spawn() {
