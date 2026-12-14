@@ -13,6 +13,8 @@ mod mods;
 mod process;
 mod report;
 mod runner;
+mod runtimes;
+mod stand_profile;
 mod staging;
 mod steam_identity;
 mod tray;

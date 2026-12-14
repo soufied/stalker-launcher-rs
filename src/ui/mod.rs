@@ -1,11 +1,12 @@
 use crate::commands::install::{check_gamma, install_custom_mo2, GammaSetup};
 use crate::commands::maintenance::{ini_value, merge_ini, windows_path};
-use crate::commands::{AnomalyInstall, CheckAnomaly, CommandArgs, FullInstall};
+use crate::commands::{AnomalyInstall, CheckAnomaly, CommandArgs, FullInstall, PurgeShaderCache};
 use crate::fsutil;
 use crate::config::{expand_path, AppConfig, ProxyConfig, SpacewarSettings, TraySettings, MODS_DIR_NAME};
 use serde::{Deserialize, Serialize};
 use crate::instances::{self, InstanceEntry, InstanceIndex, InstanceKind};
 use crate::report::{DownloadProgress, LogLevel, Reporter, TaskEvent};
+use crate::runtimes;
 use std::collections::VecDeque;
 use crate::runner::{JobControl, JobHandle};
 use crate::tray::{TrayCommand, TrayHandle};
@@ -45,6 +46,8 @@ enum JobKind {
     InstallCustomMo2,
     CheckGamma,
     CheckAnomaly,
+    InstallRuntimes,
+    ClearShaders,
 }
 
 impl JobKind {
@@ -56,6 +59,8 @@ impl JobKind {
             JobKind::InstallCustomMo2 => "Install MO2 (custom build)",
             JobKind::CheckGamma => "Check GAMMA",
             JobKind::CheckAnomaly => "Check Anomaly",
+            JobKind::InstallRuntimes => "Install runtimes",
+            JobKind::ClearShaders => "Clear shaders",
         }
     }
 }
@@ -588,8 +593,9 @@ fn build_command(config: &AppConfig, exe: &Path, game_id: &str, args: &[String])
     if let Some(proton) = &runner.proton_path {
         command.env("PROTONPATH", expand_path(proton));
     }
-    if !runner.wine_dll_overrides.trim().is_empty() {
-        command.env("WINEDLLOVERRIDES", runner.wine_dll_overrides.trim());
+    let overrides = runtimes::merge_required_overrides(&runner.wine_dll_overrides);
+    if !overrides.is_empty() {
+        command.env("WINEDLLOVERRIDES", overrides);
     }
     for (key, value) in &runner.extra_env {
         command.env(key, value);
@@ -819,6 +825,29 @@ impl LauncherApp {
         };
         let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
         self.spawn_target(&id, config, target);
+    }
+
+    fn shader_root(&self, id: &str, config: &AppConfig) -> Option<PathBuf> {
+        let is_stand = self
+            .index
+            .find(id)
+            .and_then(|entry| entry.base.clone())
+            .is_some();
+        if is_stand {
+            stand_dir_for(config, id)
+        } else {
+            config.anomaly_path.as_deref().map(expand_path)
+        }
+    }
+
+    fn log_preflight(&mut self) {
+        let Some(id) = self.detail_id.clone() else {
+            return;
+        };
+        let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
+        for line in runtimes::preflight(&config, None) {
+            self.log(line);
+        }
     }
 
     fn launch_for(&mut self, id: &str, target: LaunchTarget) {
@@ -1170,6 +1199,7 @@ impl LauncherApp {
         let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
         let args = CommandArgs::from_config(&config);
         let thread_config = config.clone();
+        let shader_root = self.shader_root(&id, &config);
         let (tx, rx) = mpsc::channel::<TaskEvent>();
         let control = JobControl::running();
         let thread_control = control.clone();
@@ -1200,6 +1230,13 @@ impl LauncherApp {
                 }
                 JobKind::InstallCustomMo2 => runtime.block_on(install_custom_mo2(&args, &reporter)),
                 JobKind::CheckGamma => check_gamma(&args, &reporter),
+                JobKind::InstallRuntimes => runtimes::install(&thread_config, &reporter),
+                JobKind::ClearShaders => match &shader_root {
+                    Some(root) => PurgeShaderCache::run(root, &reporter),
+                    None => Err(crate::error::LauncherError::Other(
+                        "the game folder is not configured".to_string(),
+                    )),
+                },
                 JobKind::CheckAnomaly => args
                     .anomaly_dir()
                     .and_then(|dir| CheckAnomaly::run(&dir, &reporter)),
@@ -1533,6 +1570,7 @@ impl LauncherApp {
         let mut start: Option<JobKind> = None;
         let mut build_stand = false;
         let mut install_deadair = false;
+        let mut run_check = false;
         let mut launch: Option<LaunchTarget> = None;
 
         ui.add_space(16.0);
@@ -1723,6 +1761,27 @@ impl LauncherApp {
                         }
                     }
                 });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Install runtimes"))
+                        .clicked()
+                    {
+                        start = Some(JobKind::InstallRuntimes);
+                    }
+                    if ui.button("Check prefix").clicked() {
+                        run_check = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !busy && processes.is_empty(),
+                            egui::Button::new("Clear shaders"),
+                        )
+                        .clicked()
+                    {
+                        start = Some(JobKind::ClearShaders);
+                    }
+                });
                 if kind == InstanceKind::Custom {
                     ui.horizontal(|ui| {
                         if ui
@@ -1749,6 +1808,9 @@ impl LauncherApp {
         }
         if let Some(target) = launch {
             self.launch(target);
+        }
+        if run_check {
+            self.log_preflight();
         }
         if build_stand {
             self.start_stand_build();
@@ -2351,6 +2413,10 @@ fn run_launch(
             .map(|path| expand_path(path))
     };
 
+    for line in runtimes::preflight(&config, Some(exe.as_path())) {
+        let severity = classify(&line);
+        let _ = tx.send(LaunchEvent::Log(severity, line));
+    }
     let mut command = build_command(&config, &exe, game_id, &args);
     match command.spawn() {
         Ok(child) => {
@@ -2564,7 +2630,10 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn mirror_mods(source: Option<&Path>, stand_mods: &Path) -> Result<usize, String> {
-    if stand_mods.symlink_metadata().is_ok() {
+    if stand_mods
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
         unlink(stand_mods)?;
     }
     std::fs::create_dir_all(stand_mods).map_err(|error| error.to_string())?;
@@ -2580,11 +2649,14 @@ fn mirror_mods(source: Option<&Path>, stand_mods: &Path) -> Result<usize, String
         if !kind.is_dir() && !kind.is_file() {
             continue;
         }
-        link_path(
-            &entry.path(),
-            &stand_mods.join(entry.file_name()),
-            kind.is_dir(),
-        )?;
+        let target = stand_mods.join(entry.file_name());
+        if target
+            .symlink_metadata()
+            .is_ok_and(|meta| !meta.file_type().is_symlink())
+        {
+            continue;
+        }
+        link_path(&entry.path(), &target, kind.is_dir())?;
         linked += 1;
     }
     Ok(linked)
@@ -2638,7 +2710,23 @@ fn write_into_stand(stand: &Path, relative: &Path, data: &[u8]) -> Result<(), St
     write_file(&stand.join(relative), data)
 }
 
-fn extract_engine_part(bytes: &[u8], stand: &Path) -> Result<usize, String> {
+fn install_coop_mod(
+    bytes: &[u8],
+    part: &str,
+    mod_name: &str,
+    mods_dir: &Path,
+    reporter: &Reporter,
+) -> Result<(), String> {
+    let target = mods_dir.join(mod_name);
+    std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+    let files = extract_part(bytes, part, &target)?;
+    reporter.info(format!(
+        "  [stand] {mod_name}: {files} file(s) installed into mods from \"{part}\""
+    ));
+    Ok(())
+}
+
+fn extract_part(bytes: &[u8], part: &str, stand: &Path) -> Result<usize, String> {
     let mut archive =
         zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| error.to_string())?;
     let mut written = 0usize;
@@ -2652,7 +2740,7 @@ fn extract_engine_part(bytes: &[u8], stand: &Path) -> Result<usize, String> {
             .map(|part| part.as_os_str().to_string_lossy().to_string())
             .collect();
         let inner = match parts.split_first() {
-            Some((top, rest)) if top.eq_ignore_ascii_case(ENGINE_PART_DIR) => rest,
+            Some((top, rest)) if top.eq_ignore_ascii_case(part) => rest,
             _ => continue,
         };
         if inner.is_empty() || file.is_dir() {
@@ -2713,6 +2801,8 @@ fn register_stand_shortcut(stand: &Path, reporter: &Reporter) -> Result<(), Stri
 
 const LINKED_GAME_DIRS: [&str; 3] = ["bin", "gamedata", "db"];
 const ENGINE_PART_DIR: &str = "Anomaly Coop - Engine";
+const COOP_CORE_PART: &str = "Anomaly Coop - Core";
+const COOP_GAMMA_PART: &str = "Anomaly Coop - GAMMA";
 const RAYLINK_SHORTCUT_TITLE: &str = "RayLink Co-op";
 const SKIPPED_BASE_ENTRIES: [&str; 6] = [
     "mods",
@@ -2947,7 +3037,10 @@ fn build_stand(plan: &StandPlan, reporter: &Reporter) -> Result<(), String> {
         mirror_mo2(gamma, &plan.stand_dir, reporter)?;
     }
 
-    let engine_files = extract_engine_part(&coop_bytes, &plan.stand_dir)?;
+    install_coop_mod(&coop_bytes, COOP_CORE_PART, stand_profile::CORE_MOD, &mods_dir, reporter)?;
+    install_coop_mod(&coop_bytes, COOP_GAMMA_PART, stand_profile::GAMMA_MOD, &mods_dir, reporter)?;
+
+    let engine_files = extract_part(&coop_bytes, ENGINE_PART_DIR, &plan.stand_dir)?;
     reporter.info(format!(
         "  [stand] {ENGINE_PART_DIR}: {engine_files} file(s) placed into bin and gamedata of the stand"
     ));
@@ -2962,6 +3055,7 @@ fn build_stand(plan: &StandPlan, reporter: &Reporter) -> Result<(), String> {
     if !plan.stand_dir.join("ModOrganizer.exe").is_file() {
         return Err("ModOrganizer.exe is missing after the install".to_string());
     }
+    crate::stand_profile::enable_coop_mods(&plan.stand_dir, reporter)?;
     register_stand_shortcut(&plan.stand_dir, reporter)?;
     reporter.info("[*] RayLink stand is ready");
     Ok(())

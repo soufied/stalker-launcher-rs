@@ -764,6 +764,9 @@ fn apply_environment(
         ));
     }
 
+    if cfg!(not(windows)) {
+        wine_dll_overrides = crate::runtimes::merge_required_overrides(&wine_dll_overrides);
+    }
     if !wine_dll_overrides.is_empty() {
         command.env("WINEDLLOVERRIDES", &wine_dll_overrides);
     }
