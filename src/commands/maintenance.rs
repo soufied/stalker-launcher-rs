@@ -12,31 +12,11 @@ use crate::runner::{
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const TEMP_PREFIXES: [&str; 2] = ["gamma-launcher-", "gamma_launcher-"];
-const INCOMPLETE_SUFFIXES: [&str; 5] = [".part", ".tmp", ".temp", ".crdownload", ".download"];
-const ARCHIVE_SUFFIXES: [&str; 3] = [".zip", ".7z", ".rar"];
 const INI_FILE_NAME: &str = "ModOrganizer.ini";
 const INI_BACKUP_NAME: &str = "ModOrganizer.ini.bak";
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SpaceEstimate {
-    pub downloads: u64,
-    pub incomplete: u64,
-    pub temp_cache: u64,
-}
 
-fn has_suffix(path: &Path, suffixes: &[&str]) -> bool {
-    let name = match path.file_name().and_then(|name| name.to_str()) {
-        Some(name) => name.to_lowercase(),
-        None => return false,
-    };
 
-    suffixes.iter().any(|suffix| name.ends_with(suffix))
-}
-
-fn has_temp_prefix(name: &str) -> bool {
-    TEMP_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
-}
 
 pub(crate) fn windows_path(path: &Path) -> String {
     linux_to_wine_path(path)
@@ -366,14 +346,6 @@ pub fn sync_mod_organizer_ini(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct PermissionReport {
-    directories: usize,
-    files: usize,
-    changed: usize,
-    rejected: usize,
-    skipped: usize,
-}
 
 #[cfg(test)]
 mod tests {
@@ -462,23 +434,5 @@ mod tests {
         assert!(changes.is_empty());
     }
 
-    #[test]
-    fn interrupted_downloads_are_recognised_by_suffix() {
-        assert!(has_suffix(
-            Path::new("/a/mod.zip.part"),
-            &INCOMPLETE_SUFFIXES
-        ));
-        assert!(has_suffix(
-            Path::new("/a/mod.CRDOWNLOAD"),
-            &INCOMPLETE_SUFFIXES
-        ));
-        assert!(!has_suffix(Path::new("/a/mod.zip"), &INCOMPLETE_SUFFIXES));
-        assert!(has_suffix(Path::new("/a/mod.7Z"), &ARCHIVE_SUFFIXES));
-    }
 
-    #[test]
-    fn only_launcher_staging_directories_are_matched() {
-        assert!(has_temp_prefix("gamma-launcher-modinstall-abcd"));
-        assert!(!has_temp_prefix("systemd-private-abcd"));
-    }
 }

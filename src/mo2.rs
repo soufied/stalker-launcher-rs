@@ -1,17 +1,12 @@
 use crate::error::{LauncherError, Result};
-use crate::userltx::UserLtx;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct Mo2Profile {
-    pub name: String,
     pub path: PathBuf,
 }
 
 impl Mo2Profile {
-    pub fn user_ltx_path(&self) -> PathBuf {
-        self.path.join("user.ltx")
-    }
 }
 
 pub fn parse_selected_profile(ini_text: &str) -> Option<String> {
@@ -90,50 +85,14 @@ pub fn resolve_active_profile(mo2_path: &Path) -> Result<Mo2Profile> {
         )));
     }
 
-    Ok(Mo2Profile { name, path })
+    Ok(Mo2Profile { path })
 }
 
-pub fn load_active_profile_user_ltx(mo2_path: &Path) -> Result<(Mo2Profile, UserLtx)> {
-    let profile = resolve_active_profile(mo2_path)?;
-    let ltx_path = profile.user_ltx_path();
 
-    let ltx = if ltx_path.is_file() {
-        UserLtx::open(&ltx_path)?
-    } else {
-        if let Some(parent) = ltx_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&ltx_path, "")?;
-        UserLtx::open(&ltx_path)?
-    };
-
-    Ok((profile, ltx))
-}
-
-pub fn sync_identity_into_active_profile(
-    mo2_path: &Path,
-    persona_name: &str,
-    network_player_name: &str,
-) -> Result<Mo2Profile> {
-    let (profile, mut ltx) = load_active_profile_user_ltx(mo2_path)?;
-
-    if !persona_name.trim().is_empty() {
-        ltx.set("cl_name", persona_name.trim());
-    }
-
-    if !network_player_name.trim().is_empty() {
-        ltx.set("net_player_name", network_player_name.trim());
-    }
-
-    ltx.save(Some(&profile.user_ltx_path()))?;
-
-    Ok(profile)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn parses_raw_selected_profile() {
@@ -166,25 +125,4 @@ mod tests {
         assert_eq!(parse_selected_profile(ini), None);
     }
 
-    #[test]
-    fn resolves_and_syncs_active_profile() {
-        let dir = std::env::temp_dir().join(format!("mo2-test-{}", std::process::id()));
-        let profiles_dir = dir.join("profiles").join("GAMMA");
-        fs::create_dir_all(&profiles_dir).unwrap();
-        fs::write(
-            dir.join("ModOrganizer.ini"),
-            "[General]\nselected_profile=@ByteArray(GAMMA)\n",
-        )
-        .unwrap();
-        fs::write(profiles_dir.join("user.ltx"), "cl_name old\r\n").unwrap();
-
-        let profile = sync_identity_into_active_profile(&dir, "Marked One", "Marked One").unwrap();
-        assert_eq!(profile.name, "GAMMA");
-
-        let saved = fs::read_to_string(profiles_dir.join("user.ltx")).unwrap();
-        assert!(saved.contains("cl_name Marked One"));
-        assert!(saved.contains("net_player_name Marked One"));
-
-        fs::remove_dir_all(&dir).ok();
-    }
 }

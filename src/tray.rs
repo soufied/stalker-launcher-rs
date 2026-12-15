@@ -13,7 +13,7 @@ mod linux {
     use super::TrayCommand;
     use ksni::blocking::TrayMethods;
     use ksni::menu::{MenuItem, StandardItem};
-    use ksni::{Icon, ToolTip, Tray};
+    use ksni::Tray;
     use std::sync::mpsc::Sender;
 
     pub struct LauncherTray {

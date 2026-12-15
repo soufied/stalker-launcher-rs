@@ -1,298 +1,38 @@
-use crate::config::{expand_path};
-
+#[cfg(not(windows))]
+use crate::config::expand_path;
+#[cfg(not(windows))]
 use std::path::{Path, PathBuf};
 
-const MAX_RUNNER_UPS: usize = 3;
+
+#[cfg(not(windows))]
 const PREFERRED_PROTON: &str = "/usr/share/steam/compatibilitytools.d/proton-cachyos-slr";
 
+#[cfg(not(windows))]
 const SYSTEM_COMPAT_TOOLS: [&str; 1] = ["/usr/share/steam/compatibilitytools.d"];
+#[cfg(not(windows))]
 const USER_COMPAT_TOOLS: [&str; 3] = [
     "$HOME/.steam/root/compatibilitytools.d",
     "$HOME/.steam/steam/compatibilitytools.d",
     "$HOME/.local/share/Steam/compatibilitytools.d",
 ];
 
-const SCORE_GAMMA_DOTTED: i32 = 400;
-const SCORE_GAMMA_PREFIXED: i32 = 350;
-const SCORE_GAMMA_PLAIN: i32 = 300;
-const SCORE_GAMMA_COMPONENT: i32 = 60;
-const SCORE_MODPACK_MARKER: i32 = 90;
-const SCORE_INSTANCE_LAYOUT: i32 = 60;
-const SCORE_DOWNLOAD_CACHE: i32 = 20;
-const SCORE_CONFIGURED_ROOT: i32 = 45;
-const PENALTY_ARCHIVED: i32 = -120;
-const PENALTY_THIRD_PARTY: i32 = -40;
-const PENALTY_PER_COMPONENT: i32 = -2;
 
-const ARCHIVED_MARKERS: [&str; 7] = [
-    "backup", "_old", " old", "copy", "recycle", ".bak", "archive",
-];
-const THIRD_PARTY_MARKERS: [&str; 4] = ["program files", "downloads/", "temp/", "tmp/"];
 
-#[derive(Debug, Clone, Default)]
-pub struct DetectionResult {
-    pub mo2_executable: Option<PathBuf>,
-    pub launcher_executable: Option<PathBuf>,
-    pub game_executable: Option<PathBuf>,
-    pub gamma_path: Option<PathBuf>,
-    pub anomaly_path: Option<PathBuf>,
-    pub proton_path: Option<PathBuf>,
-    pub messages: Vec<String>,
-}
 
-#[derive(Debug, Clone)]
-struct Candidate {
-    path: PathBuf,
-    score: i32,
-    reasons: Vec<String>,
-}
 
-impl Candidate {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            score: 0,
-            reasons: Vec::new(),
-        }
-    }
 
-    fn award(&mut self, points: i32, reason: impl Into<String>) {
-        if points == 0 {
-            return;
-        }
-        self.score += points;
-        self.reasons.push(format!("{} ({points:+})", reason.into()));
-    }
 
-    fn summary(&self) -> String {
-        if self.reasons.is_empty() {
-            return "no distinguishing signal".to_string();
-        }
-        self.reasons.join(", ")
-    }
 
-    fn depth(&self) -> usize {
-        self.path.components().count()
-    }
-}
 
-fn lowercase(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase().replace('\\', "/")
-}
 
-fn is_dir_named(path: &Path, name: &str) -> bool {
-    path.file_name()
-        .and_then(|value| value.to_str())
-        .map(|value| value.eq_ignore_ascii_case(name))
-        .unwrap_or(false)
-}
 
-fn is_anomaly_binary(path: &Path) -> bool {
-    let in_bin = path
-        .parent()
-        .map(|parent| is_dir_named(parent, "bin"))
-        .unwrap_or(false);
 
-    if !in_bin {
-        return false;
-    }
 
-    let name = match path.file_name().and_then(|value| value.to_str()) {
-        Some(name) => name.to_lowercase(),
-        None => return false,
-    };
 
-    name.starts_with("anomalydx") && name.ends_with(".exe")
-}
 
-fn renderer_rank(path: &Path) -> (i32, &'static str) {
-    let name = path
-        .file_name()
-        .map(|value| value.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
 
-    if name.starts_with("anomalydx11avx") {
-        return (14, "DirectX 11 AVX renderer, the fastest GAMMA target");
-    }
-    if name.starts_with("anomalydx11") {
-        return (12, "DirectX 11 renderer, the renderer GAMMA expects");
-    }
-    if name.starts_with("anomalydx10") {
-        return (6, "DirectX 10 renderer");
-    }
-    (3, "legacy DirectX 9 renderer")
-}
 
-fn gamma_marker(haystack: &str) -> Option<(i32, &'static str)> {
-    if haystack.contains("g.a.m.m.a") {
-        return Some((
-            SCORE_GAMMA_DOTTED,
-            "detected the preferred G.A.M.M.A. variant",
-        ));
-    }
-    if haystack.contains("stalker_gamma") || haystack.contains("stalker-gamma") {
-        return Some((
-            SCORE_GAMMA_PREFIXED,
-            "detected a preferred STALKER_GAMMA variant",
-        ));
-    }
-    if haystack.contains("gamma") {
-        return Some((SCORE_GAMMA_PLAIN, "detected a preferred GAMMA variant"));
-    }
-    None
-}
-
-fn has_gamma_component(path: &Path) -> bool {
-    path.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .map(|value| {
-                let value = value.to_lowercase();
-                value == "gamma" || value == "g.a.m.m.a" || value == "g.a.m.m.a."
-            })
-            .unwrap_or(false)
-    })
-}
-
-fn sibling_exists(path: &Path, name: &str) -> bool {
-    path.parent()
-        .map(|parent| parent.join(name).exists())
-        .unwrap_or(false)
-}
-
-fn drop_nested(roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut kept: Vec<PathBuf> = Vec::new();
-
-    for root in roots {
-        if kept.iter().any(|existing| root.starts_with(existing)) {
-            continue;
-        }
-        kept.retain(|existing| !existing.starts_with(&root));
-        kept.push(root);
-    }
-
-    kept
-}
-
-fn score_common(candidate: &mut Candidate, configured: &[PathBuf]) {
-    let haystack = lowercase(&candidate.path);
-
-    if let Some((points, reason)) = gamma_marker(&haystack) {
-        candidate.award(points, reason);
-    }
-
-    if has_gamma_component(&candidate.path) {
-        candidate.award(
-            SCORE_GAMMA_COMPONENT,
-            "a whole directory is named after GAMMA",
-        );
-    }
-
-    if ARCHIVED_MARKERS
-        .iter()
-        .any(|marker| haystack.contains(marker))
-    {
-        candidate.award(PENALTY_ARCHIVED, "looks like a backup or archived copy");
-    }
-
-    if THIRD_PARTY_MARKERS
-        .iter()
-        .any(|marker| haystack.contains(marker))
-    {
-        candidate.award(
-            PENALTY_THIRD_PARTY,
-            "lives in a generic or temporary location",
-        );
-    }
-
-    if configured
-        .iter()
-        .any(|root| candidate.path.starts_with(root))
-    {
-        candidate.award(
-            SCORE_CONFIGURED_ROOT,
-            "sits inside a directory you already configured",
-        );
-    }
-
-    let depth_penalty = PENALTY_PER_COMPONENT * candidate.depth() as i32;
-    candidate.score += depth_penalty;
-}
-
-fn score_mo2(path: PathBuf, configured: &[PathBuf]) -> Candidate {
-    let mut candidate = Candidate::new(path);
-    score_common(&mut candidate, configured);
-
-    if sibling_exists(&candidate.path, ".Grok's Modpack Installer") {
-        candidate.award(
-            SCORE_MODPACK_MARKER,
-            "the GAMMA modpack installer folder sits next to it",
-        );
-    }
-
-    if sibling_exists(&candidate.path, "mods") && sibling_exists(&candidate.path, "profiles") {
-        candidate.award(
-            SCORE_INSTANCE_LAYOUT,
-            "a complete Mod Organizer 2 instance layout",
-        );
-    }
-
-    if sibling_exists(&candidate.path, "downloads") {
-        candidate.award(
-            SCORE_DOWNLOAD_CACHE,
-            "a populated download cache is present",
-        );
-    }
-
-    candidate
-}
-
-fn select(
-    mut candidates: Vec<Candidate>,
-    target: &str,
-    messages: &mut Vec<String>,
-) -> Option<PathBuf> {
-    if candidates.is_empty() {
-        messages.push(format!("[!] No candidate was found for {target}"));
-        return None;
-    }
-
-    candidates.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| left.depth().cmp(&right.depth()))
-            .then_with(|| left.path.cmp(&right.path))
-    });
-
-    let best = candidates.remove(0);
-    messages.push(format!(
-        "[+] {target}: selected {} with score {} because {}",
-        best.path.display(),
-        best.score,
-        best.summary()
-    ));
-
-    for runner_up in candidates.iter().take(MAX_RUNNER_UPS) {
-        messages.push(format!(
-            "    rejected {} with score {} ({})",
-            runner_up.path.display(),
-            runner_up.score,
-            runner_up.summary()
-        ));
-    }
-
-    if candidates.len() > MAX_RUNNER_UPS {
-        messages.push(format!(
-            "    plus {} further candidate(s) with a lower score",
-            candidates.len() - MAX_RUNNER_UPS
-        ));
-    }
-
-    Some(best.path)
-}
-
+#[cfg(not(windows))]
 fn compat_tool_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = SYSTEM_COMPAT_TOOLS
         .iter()
@@ -309,6 +49,7 @@ fn compat_tool_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(not(windows))]
 fn proton_builds(messages: &mut Vec<String>) -> Vec<PathBuf> {
     let mut builds = Vec::new();
 
@@ -330,6 +71,7 @@ fn proton_builds(messages: &mut Vec<String>) -> Vec<PathBuf> {
     builds
 }
 
+#[cfg(not(windows))]
 fn build_named(builds: &[PathBuf], needle: &str) -> Option<PathBuf> {
     builds
         .iter()
@@ -341,6 +83,7 @@ fn build_named(builds: &[PathBuf], needle: &str) -> Option<PathBuf> {
         .cloned()
 }
 
+#[cfg(not(windows))]
 pub fn detect_proton(messages: &mut Vec<String>) -> Option<PathBuf> {
     if cfg!(windows) {
         return None;
@@ -386,90 +129,11 @@ pub fn detect_proton(messages: &mut Vec<String>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
-    #[test]
-    fn gamma_variants_outrank_every_other_signal() {
-        let configured = Vec::new();
-        let gamma = score_mo2(
-            PathBuf::from("/Games/STALKER_gamma/ModOrganizer.exe"),
-            &configured,
-        );
-        let other = score_mo2(
-            PathBuf::from("/Games/STALKER_soufied/ModOrganizer.exe"),
-            &configured,
-        );
 
-        assert!(gamma.score > other.score);
-    }
 
-    #[test]
-    fn dotted_variants_outrank_plain_ones() {
-        let configured = Vec::new();
-        let dotted = score_mo2(
-            PathBuf::from("/Games/G.A.M.M.A./ModOrganizer.exe"),
-            &configured,
-        );
-        let plain = score_mo2(
-            PathBuf::from("/Games/gamma_pack/ModOrganizer.exe"),
-            &configured,
-        );
 
-        assert!(dotted.score > plain.score);
-    }
 
-    #[test]
-    fn backups_lose_against_live_installations() {
-        let configured = Vec::new();
-        let live = score_mo2(PathBuf::from("/Games/GAMMA/ModOrganizer.exe"), &configured);
-        let backup = score_mo2(
-            PathBuf::from("/Games/GAMMA_backup/ModOrganizer.exe"),
-            &configured,
-        );
 
-        assert!(live.score > backup.score);
-    }
 
-    #[test]
-    fn renderers_are_ranked_from_fastest_to_slowest() {
-        let avx = renderer_rank(Path::new("/a/bin/AnomalyDX11AVX.exe")).0;
-        let dx11 = renderer_rank(Path::new("/a/bin/AnomalyDX11.exe")).0;
-        let dx10 = renderer_rank(Path::new("/a/bin/AnomalyDX10AVX.exe")).0;
-        let dx9 = renderer_rank(Path::new("/a/bin/AnomalyDX9AVX.exe")).0;
-
-        assert!(avx > dx11 && dx11 > dx10 && dx10 > dx9);
-    }
-
-    #[test]
-    fn only_binaries_inside_a_bin_folder_are_accepted() {
-        assert!(is_anomaly_binary(Path::new("/a/bin/AnomalyDX11AVX.exe")));
-        assert!(!is_anomaly_binary(Path::new("/a/AnomalyDX11AVX.exe")));
-        assert!(!is_anomaly_binary(Path::new("/a/bin/notes.txt")));
-    }
-
-    #[test]
-    fn nested_roots_are_scanned_only_once() {
-        let roots = drop_nested(vec![
-            PathBuf::from("/home/user/Games/GAMMA"),
-            PathBuf::from("/home/user"),
-            PathBuf::from("/mnt/games"),
-        ]);
-
-        assert_eq!(
-            roots,
-            vec![PathBuf::from("/home/user"), PathBuf::from("/mnt/games")]
-        );
-    }
-
-    #[test]
-    fn deeply_nested_copies_lose_to_shallow_installations() {
-        let configured = Vec::new();
-        let shallow = score_mo2(PathBuf::from("/Games/GAMMA/ModOrganizer.exe"), &configured);
-        let deep = score_mo2(
-            PathBuf::from("/Games/GAMMA/nested/copy2/ModOrganizer.exe"),
-            &configured,
-        );
-
-        assert!(shallow.score > deep.score);
-    }
 }

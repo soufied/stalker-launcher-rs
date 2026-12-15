@@ -116,36 +116,121 @@ fn mo2_present(gamma_dir: &Path) -> bool {
         })
 }
 
-pub fn check_gamma(args: &CommandArgs, reporter: &Reporter) -> Result<()> {
-    let gamma_dir = args.gamma_dir()?;
+fn report_status(reporter: &Reporter, name: &str, ok: bool) -> bool {
+    if ok {
+        reporter.info(format!("[OK] {name}"));
+    } else {
+        reporter.warn(format!("[MISSING] {name}"));
+    }
+    ok
+}
+
+pub async fn check_gamma(args: &CommandArgs, reporter: &Reporter) -> Result<()> {
     let anomaly_dir = args.anomaly_dir()?;
-    let grok_dir = args.grok_installer_dir()?.join(MODPACK_DIR_NAME);
+    let gamma_dir = args.gamma_dir()?;
+    let grok_mod_dir = args.grok_installer_dir()?.join(MODPACK_DIR_NAME);
+    let mod_dir = args.mods_dir()?;
+    let dl_dir = args.downloads_dir()?;
+    fs::create_dir_all(&dl_dir)?;
 
-    let checks = [
-        ("Anomaly game files (bin)", anomaly_dir.join("bin").is_dir()),
-        ("G.A.M.M.A. folder", gamma_dir.is_dir()),
-        ("Mod Organizer 2", mo2_present(&gamma_dir)),
-        ("mods folder", gamma_dir.join("mods").is_dir()),
-        ("G.A.M.M.A. profile", gamma_dir.join("profiles").is_dir()),
-        ("G.A.M.M.A. modpack files", grok_dir.is_dir()),
-    ];
+    let mut repaired = 0usize;
+    let mut broken: Vec<String> = Vec::new();
 
-    let mut missing = 0usize;
-    for (name, ok) in checks {
-        if ok {
-            reporter.info(format!("[OK] {name}"));
-        } else {
-            reporter.warn(format!("[MISSING] {name}"));
-            missing += 1;
+    reporter.info("-- Checking Anomaly");
+    let bin_present = report_status(reporter, "Anomaly game files (bin)", anomaly_dir.join("bin").is_dir());
+    let anomaly_ok = bin_present
+        && match CheckAnomaly::run(&anomaly_dir, reporter) {
+            Ok(()) => {
+                reporter.info("[OK] Anomaly files match their checksums");
+                true
+            }
+            Err(error) => {
+                reporter.warn(format!("[BROKEN] Anomaly files: {error}"));
+                false
+            }
+        };
+    if !anomaly_ok {
+        reporter.info("[+] Restoring Anomaly from the base archive");
+        AnomalyInstall::run(args, reporter).await?;
+        repaired += 1;
+        if let Err(error) = CheckAnomaly::run(&anomaly_dir, reporter) {
+            broken.push(format!("Anomaly files: {error}"));
         }
     }
 
-    if missing == 0 {
-        reporter.info("[+] G.A.M.M.A. looks complete");
+    reporter.info("-- Checking G.A.M.M.A. base");
+    report_status(reporter, "G.A.M.M.A. folder", gamma_dir.is_dir());
+    let modpack_ok = report_status(reporter, "G.A.M.M.A. modpack files", grok_mod_dir.is_dir());
+    let mods_folder_ok = report_status(reporter, "mods folder", mod_dir.is_dir());
+    let mo2_ok = report_status(reporter, "Mod Organizer 2", mo2_present(&gamma_dir));
+    if !(modpack_ok && mods_folder_ok) {
+        reporter.info("[+] Restoring the G.A.M.M.A. base setup");
+        GammaSetup::run(args, reporter).await?;
+        repaired += 1;
+    } else if !mo2_ok {
+        reporter.info("[+] Restoring Mod Organizer 2");
+        GammaSetup::install_mo2_only(args, reporter).await?;
+        repaired += 1;
+    }
+
+    let profile_ok = report_status(
+        reporter,
+        "G.A.M.M.A. profile",
+        gamma_dir
+            .join("profiles")
+            .join("G.A.M.M.A")
+            .join("modlist.txt")
+            .is_file(),
+    );
+    if !profile_ok {
+        FullInstall::install_modorganizer_profile(&gamma_dir, reporter)?;
+        repaired += 1;
+    }
+
+    reporter.info("-- Checking mods");
+    let mods = read_mod_maker(&modpack_data_dir(&gamma_dir), reporter)?;
+    let missing: Vec<String> = mods
+        .iter()
+        .filter(|entry| {
+            let info = entry.info();
+            !is_excluded(&info.name, &info.title)
+                && !FullInstall::is_already_installed(&mod_dir, &info.name)
+        })
+        .map(|entry| entry.info().display_title().to_string())
+        .collect();
+
+    if missing.is_empty() {
+        reporter.info("[OK] all mods are installed");
+    } else {
+        for title in &missing {
+            reporter.warn(format!("[MISSING] mod: {title}"));
+        }
+        reporter.info(format!(
+            "[+] Installing {} missing mod(s), installed mods are left alone",
+            missing.len()
+        ));
+        FullInstall::install_mods(&gamma_dir, &dl_dir, &mod_dir, false, reporter).await?;
+        repaired += 1;
+    }
+
+    FullInstall::install_git_resources(&dl_dir, &mod_dir, reporter).await?;
+
+    if broken.is_empty() {
+        if repaired == 0 {
+            reporter.info("[+] G.A.M.M.A. is complete, nothing needed repair");
+        } else {
+            reporter.info(format!(
+                "[+] Repaired {repaired} part(s), G.A.M.M.A. is complete"
+            ));
+        }
         Ok(())
     } else {
-        Err(crate::error::LauncherError::Other(format!(
-            "{missing} item(s) missing, run Install GAMMA"
+        for item in &broken {
+            reporter.error(item.clone());
+        }
+        Err(LauncherError::Other(format!(
+            "{} item(s) still broken after repair",
+            broken.len()
         )))
     }
 }
@@ -272,6 +357,10 @@ impl GammaSetup {
         fs::create_dir_all(args.mods_dir()?)?;
         Ok(())
     }
+}
+
+fn is_excluded(name: &str, title: &str) -> bool {
+    name == "164- Hunger Thirst Sleep UI 0.71 - xcvb" || title == "FDDA Redone Fixes"
 }
 
 pub struct FullInstall;
@@ -417,12 +506,7 @@ impl FullInstall {
                 index + 1
             ));
 
-            if name == "164- Hunger Thirst Sleep UI 0.71 - xcvb" {
-                reporter.info("    Skipping, this entry is excluded by the launcher");
-                skipped += 1;
-                continue;
-            }
-            if entry.info().title == "FDDA Redone Fixes" {
+            if is_excluded(&name, &entry.info().title) {
                 reporter.info("    Skipping, this entry is excluded by the launcher");
                 skipped += 1;
                 continue;

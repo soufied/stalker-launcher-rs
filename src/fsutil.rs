@@ -10,12 +10,6 @@ pub const EXECUTABLE_MODE: u32 = 0o755;
 const MINIMUM_DIRECTORY_BITS: u32 = 0o700;
 const MINIMUM_FILE_BITS: u32 = 0o600;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionOutcome {
-    Unchanged,
-    Changed,
-    Rejected,
-}
 
 #[cfg(unix)]
 fn permission_bits(path: &Path) -> Option<u32> {
@@ -43,26 +37,21 @@ pub fn raise_permissions(path: &Path, bits: u32) {
 }
 
 #[cfg(unix)]
-pub fn force_permissions(path: &Path, mode: u32) -> PermissionOutcome {
+pub fn force_permissions(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
 
     if permission_bits(path) == Some(mode) {
-        return PermissionOutcome::Unchanged;
+        return;
     }
 
-    match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
-        Ok(()) => PermissionOutcome::Changed,
-        Err(_) => PermissionOutcome::Rejected,
-    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
 }
 
 #[cfg(not(unix))]
 pub fn raise_permissions(_path: &Path, _bits: u32) {}
 
 #[cfg(not(unix))]
-pub fn force_permissions(_path: &Path, _mode: u32) -> PermissionOutcome {
-    PermissionOutcome::Unchanged
-}
+pub fn force_permissions(_path: &Path, _mode: u32) {}
 
 pub fn ensure_directory(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
@@ -123,7 +112,7 @@ pub fn apply_archive_file_mode(path: &Path, archived_mode: Option<u32>) {
         FILE_MODE
     };
 
-    let _ = force_permissions(path, mode);
+    force_permissions(path, mode);
 }
 
 pub fn relax_tree_permissions(root: &Path) {
@@ -151,38 +140,7 @@ pub fn relax_tree_permissions(root: &Path) {
     }
 }
 
-pub fn directory_size(path: &Path) -> u64 {
-    WalkDir::new(path)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| entry.metadata().ok())
-        .map(|metadata| metadata.len())
-        .sum()
-}
 
-pub fn remove_path(path: &Path) -> Result<u64> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
-    };
-
-    if metadata.is_dir() {
-        let size = directory_size(path);
-        relax_tree_permissions(path);
-        fs::remove_dir_all(path)?;
-        return Ok(size);
-    }
-
-    if let Some(parent) = path.parent() {
-        raise_permissions(parent, MINIMUM_DIRECTORY_BITS);
-    }
-
-    let size = metadata.len();
-    fs::remove_file(path)?;
-    Ok(size)
-}
 
 pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     ensure_directory(dst)?;
@@ -291,7 +249,7 @@ mod tests {
         let nested = root.path().join("locked").join("deeper");
 
         ensure_directory(&nested).unwrap();
-        let _ = force_permissions(&nested, 0o500);
+        force_permissions(&nested, 0o500);
         ensure_directory(&nested).unwrap();
 
         let file = nested.join("payload.txt");
@@ -307,7 +265,7 @@ mod tests {
         let file = root.path().join("meta.ini");
 
         fs::write(&file, b"old").unwrap();
-        let _ = force_permissions(&file, 0o444);
+        force_permissions(&file, 0o444);
 
         prepare_file_target(&file).unwrap();
         fs::write(&file, b"new").unwrap();
@@ -348,16 +306,4 @@ mod tests {
         assert_eq!(permission_bits(&file), Some(EXECUTABLE_MODE));
     }
 
-    #[test]
-    fn removing_a_read_only_tree_succeeds() {
-        let root = tempfile::tempdir().unwrap();
-        let tree = root.path().join("mods");
-
-        ensure_directory(&tree.join("inner")).unwrap();
-        fs::write(tree.join("inner").join("a.txt"), b"1234").unwrap();
-        let _ = force_permissions(&tree.join("inner"), 0o500);
-
-        assert_eq!(remove_path(&tree).unwrap(), 4);
-        assert!(!tree.exists());
-    }
 }

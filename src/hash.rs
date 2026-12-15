@@ -32,7 +32,6 @@ pub fn check_hash(
     let mut read_total: u64 = 0;
     let id = file.to_string_lossy().to_string();
 
-    reporter.task_started(&id, label);
 
     loop {
         if let Err(error) = reporter.checkpoint() {

@@ -151,6 +151,250 @@ fn is_retryable(error: &reqwest::Error) -> bool {
     }
 }
 
+const MODDB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+
+fn with_site_headers(request: RequestBuilder, url: &str) -> RequestBuilder {
+    if !cfg!(windows) || !is_moddb_url(url) {
+        return request;
+    }
+
+    request
+        .header(reqwest::header::USER_AGENT, MODDB_USER_AGENT)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header(reqwest::header::REFERER, "https://www.moddb.com/")
+}
+
+#[derive(Clone, Debug)]
+pub enum ExternalTool {
+    Impersonate(PathBuf),
+    Curl(PathBuf),
+    Wget(PathBuf),
+}
+
+impl ExternalTool {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Impersonate(_) => "curl-impersonate",
+            Self::Curl(_) => "curl",
+            Self::Wget(_) => "wget",
+        }
+    }
+
+    pub fn fetch_page(&self, url: &str) -> Result<(String, String)> {
+        match self {
+            Self::Impersonate(binary) => curl_page(binary, url, false),
+            Self::Curl(binary) => curl_page(binary, url, true),
+            Self::Wget(binary) => wget_page(binary, url),
+        }
+    }
+
+    pub fn download(&self, url: &str, destination: &Path) -> Result<()> {
+        let result = match self {
+            Self::Impersonate(binary) => curl_download(binary, url, destination, false),
+            Self::Curl(binary) => curl_download(binary, url, destination, true),
+            Self::Wget(binary) => wget_download(binary, url, destination),
+        };
+        if result.is_err() {
+            let _ = fs::remove_file(destination);
+        }
+        result
+    }
+}
+
+pub fn external_tools() -> Vec<ExternalTool> {
+    static TOOLS: OnceLock<Vec<ExternalTool>> = OnceLock::new();
+    TOOLS.get_or_init(locate_external_tools).clone()
+}
+
+fn locate_external_tools() -> Vec<ExternalTool> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+
+    let mut tools = Vec::new();
+    if let Some(path) = locate_impersonator() {
+        tools.push(ExternalTool::Impersonate(path));
+    }
+    if let Some(path) = find_on_path(&["curl.exe"]) {
+        tools.push(ExternalTool::Curl(path));
+    }
+    if let Some(path) = find_on_path(&["wget.exe"]) {
+        tools.push(ExternalTool::Wget(path));
+    }
+    tools
+}
+
+fn locate_impersonator() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("STALKER_CURL_IMPERSONATE") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    find_on_path(&[
+        "curl_chrome131.exe",
+        "curl_chrome124.exe",
+        "curl_chrome116.exe",
+        "curl-impersonate.exe",
+        "curl-impersonate-chrome.exe",
+    ])
+}
+
+fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default();
+    if let Some(parent) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        dirs.push(parent);
+    }
+
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn run_tool(command: &mut std::process::Command, binary: &Path) -> Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+        .output()
+        .map_err(|e| LauncherError::Other(format!("could not run {}: {e}", binary.display())))
+}
+
+fn curl_page(binary: &Path, url: &str, plain: bool) -> Result<(String, String)> {
+    let body = tempfile::NamedTempFile::new()
+        .map_err(|e| LauncherError::Other(format!("could not create a temp file: {e}")))?;
+
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(["-sSL", "--compressed", "--max-time", "120", "-o"])
+        .arg(body.path())
+        .args(["-w", "%{url_effective}\n%{http_code}"]);
+    if plain {
+        command.args(["-A", MODDB_USER_AGENT]);
+    }
+    command.arg(url);
+
+    let output = run_tool(&mut command, binary)?;
+    if !output.status.success() {
+        return Err(LauncherError::Other(format!(
+            "curl failed for {url}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let mut parts = stdout.lines();
+    let final_url = parts.next().unwrap_or_default().trim().to_string();
+    let status = parts.next().unwrap_or_default().trim().to_string();
+    if status.starts_with('4') || status.starts_with('5') {
+        return Err(LauncherError::Other(format!("HTTP {status} from {url}")));
+    }
+
+    let text = std::fs::read_to_string(body.path())
+        .map_err(|e| LauncherError::Other(format!("could not read the page: {e}")))?;
+    Ok((text, final_url))
+}
+
+fn wget_page(binary: &Path, url: &str) -> Result<(String, String)> {
+    let body = tempfile::NamedTempFile::new()
+        .map_err(|e| LauncherError::Other(format!("could not create a temp file: {e}")))?;
+
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(["-q", "--max-redirect=20", "--tries=3", "--timeout=60", "--user-agent"])
+        .arg(MODDB_USER_AGENT)
+        .arg("-O")
+        .arg(body.path())
+        .arg(url);
+
+    let output = run_tool(&mut command, binary)?;
+    if !output.status.success() {
+        return Err(LauncherError::Other(format!(
+            "wget failed for {url}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let text = std::fs::read_to_string(body.path())
+        .map_err(|e| LauncherError::Other(format!("could not read the page: {e}")))?;
+    Ok((text, url.to_string()))
+}
+
+fn curl_download(binary: &Path, url: &str, destination: &Path, plain: bool) -> Result<()> {
+    let mut command = std::process::Command::new(binary);
+    command
+        .args([
+            "-sSL",
+            "--compressed",
+            "--fail",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "30",
+            "-o",
+        ])
+        .arg(destination);
+    if plain {
+        command.args(["-A", MODDB_USER_AGENT]);
+    }
+    command.arg(url);
+
+    let output = run_tool(&mut command, binary)?;
+    if !output.status.success() {
+        return Err(LauncherError::Other(format!(
+            "curl could not download {url}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn wget_download(binary: &Path, url: &str, destination: &Path) -> Result<()> {
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(["-q", "--max-redirect=20", "--tries=3", "--timeout=60", "--user-agent"])
+        .arg(MODDB_USER_AGENT)
+        .arg("-O")
+        .arg(destination)
+        .arg(url);
+
+    let output = run_tool(&mut command, binary)?;
+    if !output.status.success() {
+        return Err(LauncherError::Other(format!(
+            "wget could not download {url}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+pub fn is_moddb_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+        .map(|host| host == "moddb.com" || host.ends_with(".moddb.com"))
+        .unwrap_or(false)
+}
+
 async fn send_once(request: RequestBuilder, check_status: bool) -> Result<Response> {
     let response = request.send().await?;
 
@@ -172,7 +416,7 @@ pub async fn request_with_failover(
     loop {
         reporter.checkpoint_async().await?;
 
-        let mut request = http_client().get(url);
+        let mut request = with_site_headers(http_client().get(url), url);
         if let Some(value) = accept {
             request = request.header("Accept", value);
         }
@@ -490,7 +734,24 @@ impl DefaultDownloader {
     }
 
     async fn fetch(&self, archive: &Path, reporter: &Reporter) -> Result<()> {
-        let response = send_once(http_client().get(&self.url), true).await?;
+        if is_moddb_url(&self.url) {
+            for tool in external_tools() {
+                reporter.info(format!(
+                    "[*] Downloading {} with {}",
+                    file_name_of(archive),
+                    tool.label()
+                ));
+                let url = self.url.clone();
+                let destination = archive.to_path_buf();
+                let runner = tool.clone();
+                match tokio::task::spawn_blocking(move || runner.download(&url, &destination)).await {
+                    Ok(Ok(())) => return Ok(()),
+                    Ok(Err(error)) => reporter.warn(format!("[!] {} failed: {error}", tool.label())),
+                    Err(error) => reporter.warn(format!("[!] {} failed: {error}", tool.label())),
+                }
+            }
+        }
+        let response = send_once(with_site_headers(http_client().get(&self.url), &self.url), true).await?;
 
         let total = response.content_length();
         let id = self.url.clone();
@@ -505,7 +766,6 @@ impl DefaultDownloader {
             None => reporter.info(format!("[>] {label} (unknown size) from {}", self.url)),
         }
 
-        reporter.task_started(&id, &label);
         let outcome = write_body(response, archive, &id, &label, total, reporter).await;
         reporter.task_finished(&id, outcome.as_ref().err().map(|error| error.to_string()));
         outcome

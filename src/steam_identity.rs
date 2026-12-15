@@ -241,49 +241,10 @@ pub fn spacewar_identity_env_vars(nickname: &str) -> Vec<(String, String)> {
     ]
 }
 
-pub fn spacewar_persona_env_vars(nickname: &str) -> Vec<(String, String)> {
-    vec![
-        ("WINEUSERNAME".to_string(), nickname.to_string()),
-        ("USERNAME".to_string(), nickname.to_string()),
-        ("USER".to_string(), nickname.to_string()),
-    ]
-}
 
-const LSTEAMCLIENT_DLL: &str = "lsteamclient";
 
-pub fn steam_ipc_env_vars() -> Vec<(String, String)> {
-    let mut vars = Vec::new();
-    if let Ok(xdg_runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !xdg_runtime_dir.trim().is_empty() {
-            vars.push(("XDG_RUNTIME_DIR".to_string(), xdg_runtime_dir));
-        }
-    }
-    vars
-}
 
-pub fn dll_override_disables_lsteamclient(overrides: &str) -> bool {
-    overrides.split(';').any(|entry| {
-        let entry = entry.trim();
-        let mut parts = entry.splitn(2, '=');
-        let key = parts.next().unwrap_or("").trim();
-        let value = parts.next().unwrap_or("").trim();
-        if !key.eq_ignore_ascii_case(LSTEAMCLIENT_DLL) {
-            return false;
-        }
-        value.is_empty() || value.eq_ignore_ascii_case("b") || value.eq_ignore_ascii_case("builtin")
-    })
-}
 
-pub fn strip_lsteamclient_override(overrides: &str) -> String {
-    overrides
-        .split(';')
-        .filter(|entry| {
-            let key = entry.trim().split('=').next().unwrap_or("").trim();
-            !key.eq_ignore_ascii_case(LSTEAMCLIENT_DLL)
-        })
-        .collect::<Vec<_>>()
-        .join(";")
-}
 
 pub fn steam_exe_stub_path(wine_prefix: &Path) -> PathBuf {
     wine_prefix

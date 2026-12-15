@@ -353,36 +353,36 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 
         visuals.panel_fill = panel;
         visuals.window_fill = panel;
-        visuals.window_stroke = Stroke::new(1.0, ACCENT_DIM);
+        visuals.window_stroke = Stroke::new(1.0_f32, ACCENT_DIM);
         visuals.extreme_bg_color = base;
         visuals.faint_bg_color = raised;
         visuals.hyperlink_color = ACCENT;
         visuals.warn_fg_color = WARN;
         visuals.error_fg_color = ERROR;
         visuals.selection.bg_fill = Color32::from_rgb(92, 78, 36);
-        visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
 
         visuals.widgets.noninteractive.bg_fill = panel;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, raised);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, raised);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
 
         visuals.widgets.inactive.bg_fill = raised;
         visuals.widgets.inactive.weak_bg_fill = raised;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, edge);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, edge);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
 
         visuals.widgets.hovered.bg_fill = hover;
         visuals.widgets.hovered.weak_bg_fill = hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, TEXT);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, TEXT);
 
         visuals.widgets.active.bg_fill = pressed;
         visuals.widgets.active.weak_bg_fill = pressed;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, TEXT);
 
         visuals.widgets.open.bg_fill = hover;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_DIM);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_DIM);
     }
 
     ctx.set_visuals(visuals);
@@ -436,6 +436,12 @@ pub struct LauncherApp {
     sync_text: String,
     sync_report: Vec<String>,
     sync_checked: Option<String>,
+    host_log_text: String,
+    mo2_report_rx: Option<mpsc::Receiver<Vec<String>>>,
+    sync_rx: Option<mpsc::Receiver<SyncOutcome>>,
+    revert_rx: Option<mpsc::Receiver<RevertOutcome>>,
+    proxy_check_rx: Option<mpsc::Receiver<crate::proxy_check::ProxyCheckReport>>,
+    proxy_check_lines: Vec<String>,
     create_error: Option<String>,
     pending_delete: Option<String>,
     detail_id: Option<String>,
@@ -645,6 +651,12 @@ impl LauncherApp {
             sync_text: String::new(),
             sync_report: Vec::new(),
             sync_checked: None,
+            host_log_text: String::new(),
+            mo2_report_rx: None,
+            sync_rx: None,
+            revert_rx: None,
+            proxy_check_rx: None,
+            proxy_check_lines: Vec::new(),
             create_error: None,
             pending_delete: None,
             detail_id: None,
@@ -867,6 +879,7 @@ impl LauncherApp {
     fn refresh_mo2_report(&mut self) {
         let Some(id) = self.detail_id.clone() else {
             self.mo2_lines.clear();
+            self.mo2_report_rx = None;
             return;
         };
         let is_stand = self
@@ -879,18 +892,25 @@ impl LauncherApp {
         } else {
             config.runner.effective_mo2_shortcut_title().to_string()
         };
-        self.mo2_lines = match mo2_locations(&config, is_stand) {
-            Some((root, game)) => {
-                mo2_manage::preflight(
-                    &root.join("ModOrganizer.exe"),
-                    &game,
-                    Some(shortcut.as_str()),
-                    is_stand,
-                )
-                .lines
-            }
-            None => vec!["[-] Mod Organizer 2 is not set up for this instance".to_string()],
-        };
+        let locations = mo2_locations(&config, is_stand);
+        let (tx, rx) = mpsc::channel();
+        self.mo2_report_rx = Some(rx);
+        self.mo2_lines = vec!["[*] checking Mod Organizer 2...".to_string()];
+        thread::spawn(move || {
+            let lines = match locations {
+                Some((root, game)) => {
+                    mo2_manage::preflight(
+                        &root.join("ModOrganizer.exe"),
+                        &game,
+                        Some(shortcut.as_str()),
+                        is_stand,
+                    )
+                    .lines
+                }
+                None => vec!["[-] Mod Organizer 2 is not set up for this instance".to_string()],
+            };
+            let _ = tx.send(lines);
+        });
     }
 
     fn fix_mo2_paths(&mut self) {
@@ -940,16 +960,9 @@ impl LauncherApp {
         let Some(id) = self.detail_id.clone() else {
             return;
         };
-        if apply {
-            if mo2_manage::mo2_running() {
-                self.log("[!] Mod Organizer 2 is running, close it before syncing");
-                self.log_mo2_processes();
-                return;
-            }
-            if self.sync_checked.as_deref() != Some(self.sync_text.as_str()) {
-                self.log("[!] press Check Sync first with this exact list, then Sync Now");
-                return;
-            }
+        if self.sync_rx.is_some() {
+            self.log("[!] a sync is already in progress");
+            return;
         }
         let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
         let Some(stand) = stand_dir_for(&config, &id) else {
@@ -960,42 +973,22 @@ impl LauncherApp {
             self.log("[!] no profile modlist.txt in the RayLink stand");
             return;
         };
-        let installed = |name: &str| stand.join("mods").join(name).is_dir();
-        let result = if apply {
-            mo2_sync::sync_now(&modlist, &self.sync_text, &installed)
-        } else {
-            mo2_sync::check_sync(&modlist, &self.sync_text, &installed)
-        };
-        match result {
-            Ok(lines) => {
-                for line in &lines {
-                    self.log(line.clone());
-                }
-                self.sync_report = lines;
-                if apply {
-                    self.sync_checked = None;
-                    self.refresh_mo2_report();
-                } else {
-                    self.sync_checked = Some(self.sync_text.clone());
-                }
-            }
-            Err(error) => {
-                self.log(format!("[!] {error}"));
-                self.sync_report = vec![format!("[!] {error}")];
-                if !apply {
-                    self.sync_checked = None;
-                }
-            }
-        }
+        let text = self.sync_text.clone();
+        let host_log = self.host_log_text.clone();
+        let checked = self.sync_checked.clone();
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(execute_sync(apply, text, host_log, checked, stand, modlist));
+        });
     }
 
     fn run_revert(&mut self) {
         let Some(id) = self.detail_id.clone() else {
             return;
         };
-        if mo2_manage::mo2_running() {
-            self.log("[!] Mod Organizer 2 is running, close it before restoring your list");
-            self.log_mo2_processes();
+        if self.revert_rx.is_some() {
+            self.log("[!] a restore is already in progress");
             return;
         }
         let config = self.with_global(self.resolve_base(&id, self.apply_form(self.load_config(&id))));
@@ -1007,18 +1000,78 @@ impl LauncherApp {
             self.log("[!] no profile modlist.txt in the RayLink stand");
             return;
         };
-        match mo2_sync::revert(&modlist) {
-            Ok(backup) => {
-                let line = format!(
-                    "[+] Your list was restored from {} (that backup is now marked .restored)",
-                    backup.display()
-                );
-                self.log(line.clone());
-                self.sync_report = vec![line];
-                self.sync_checked = None;
-                self.refresh_mo2_report();
+        let (tx, rx) = mpsc::channel();
+        self.revert_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(execute_revert(modlist));
+        });
+    }
+
+    fn apply_sync_outcome(&mut self, outcome: SyncOutcome) {
+        for line in outcome.logs {
+            self.log(line);
+        }
+        let Some(result) = outcome.result else {
+            return;
+        };
+        match result {
+            Ok(lines) => {
+                self.sync_report = lines;
+                if outcome.apply {
+                    self.sync_checked = None;
+                    self.refresh_mo2_report();
+                } else {
+                    self.sync_checked = Some(outcome.checked_text);
+                }
             }
-            Err(error) => self.log(format!("[!] {error}")),
+            Err(error) => {
+                self.sync_report = vec![format!("[!] {error}")];
+                if !outcome.apply {
+                    self.sync_checked = None;
+                }
+            }
+        }
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        let polled = self.mo2_report_rx.as_ref().map(|rx| rx.try_recv());
+        match polled {
+            None => {}
+            Some(Ok(lines)) => {
+                self.mo2_report_rx = None;
+                self.mo2_lines = lines;
+            }
+            Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Some(Err(TryRecvError::Disconnected)) => self.mo2_report_rx = None,
+        }
+
+        let polled = self.sync_rx.as_ref().map(|rx| rx.try_recv());
+        match polled {
+            None => {}
+            Some(Ok(outcome)) => {
+                self.sync_rx = None;
+                self.apply_sync_outcome(outcome);
+            }
+            Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Some(Err(TryRecvError::Disconnected)) => self.sync_rx = None,
+        }
+
+        let polled = self.revert_rx.as_ref().map(|rx| rx.try_recv());
+        match polled {
+            None => {}
+            Some(Ok(outcome)) => {
+                self.revert_rx = None;
+                for line in &outcome.logs {
+                    self.log(line.clone());
+                }
+                if let Some(Ok(_)) = outcome.result {
+                    self.sync_report = outcome.logs;
+                    self.sync_checked = None;
+                    self.refresh_mo2_report();
+                }
+            }
+            Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Some(Err(TryRecvError::Disconnected)) => self.revert_rx = None,
         }
     }
 
@@ -1109,10 +1162,13 @@ impl LauncherApp {
         let result = process.child.kill();
         if !cfg!(windows) {
             if let Some(prefix) = &process.prefix {
-                let _ = Command::new("wineserver")
-                    .arg("-k")
-                    .env("WINEPREFIX", prefix)
-                    .output();
+                let prefix = prefix.clone();
+                thread::spawn(move || {
+                    let _ = Command::new("wineserver")
+                        .arg("-k")
+                        .env("WINEPREFIX", prefix)
+                        .output();
+                });
             }
         }
         result
@@ -1422,7 +1478,7 @@ impl LauncherApp {
                     runtime.block_on(GammaSetup::install_mo2_only(&args, &reporter))
                 }
                 JobKind::InstallCustomMo2 => runtime.block_on(install_custom_mo2(&args, &reporter)),
-                JobKind::CheckGamma => check_gamma(&args, &reporter),
+                JobKind::CheckGamma => runtime.block_on(check_gamma(&args, &reporter)),
                 JobKind::InstallRuntimes => runtimes::install(&thread_config, &reporter),
                 JobKind::ClearShaders => match &shader_root {
                     Some(root) => PurgeShaderCache::run(root, &reporter),
@@ -1481,7 +1537,6 @@ impl LauncherApp {
                         push_log(&mut self.logs, format!("[!] {error}"));
                     }
                 }
-                Ok(_) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
             }
@@ -2028,14 +2083,50 @@ impl LauncherApp {
                     ui.separator();
                     section_title(ui, "RayLink sync (for Clients: make your mods match the host)");
                     ui.weak("Paste the host's modlist.txt below. Check Sync compares it with your list. Sync Now turns mods on or off to match, after a backup. Mods are never removed. Revert Sync restores the last backup.");
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.sync_text)
-                                .desired_rows(8)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Paste the host's modlist.txt here (lines start with + or -)"),
-                        );
+                    ui.add_space(4.0);
+                    ui.columns(3, |cols| {
+                        cols[0].strong("Host modlist.txt");
+                        egui::ScrollArea::vertical()
+                            .id_salt("raylink_sync_modlist")
+                            .max_height(150.0)
+                            .auto_shrink([false, false])
+                            .show(&mut cols[0], |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.sync_text)
+                                        .desired_rows(8)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Paste the host's modlist.txt here (lines start with + or -)"),
+                                );
+                            });
+                        cols[1].strong("Host mismatch log (optional)");
+                        egui::ScrollArea::vertical()
+                            .id_salt("raylink_sync_host_log")
+                            .max_height(150.0)
+                            .auto_shrink([false, false])
+                            .show(&mut cols[1], |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.host_log_text)
+                                        .desired_rows(8)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Paste the host's [coop] mismatch log here"),
+                                );
+                            });
+                        cols[2].strong("Sync report");
+                        egui::ScrollArea::vertical()
+                            .id_salt("raylink_sync_report")
+                            .max_height(150.0)
+                            .auto_shrink([false, false])
+                            .show(&mut cols[2], |ui| {
+                                if sync_report.is_empty() {
+                                    ui.weak("No report yet. Press Check Sync.");
+                                } else {
+                                    for line in &sync_report {
+                                        ui.label(line.as_str());
+                                    }
+                                }
+                            });
                     });
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!busy, egui::Button::new("Check Sync")).clicked() {
                             sync_check = true;
@@ -2047,15 +2138,8 @@ impl LauncherApp {
                             sync_revert = true;
                         }
                     });
-                    if !sync_report.is_empty() {
-                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                            for line in &sync_report {
-                                ui.label(line.as_str());
-                            }
-                        });
-                    }
                 }
-                ui.add_space(16.0);
+                ui.add_space(48.0);
             });
 
         if detect {
@@ -2203,7 +2287,41 @@ impl LauncherApp {
         );
     }
 
+    fn start_proxy_check(&mut self) {
+        let config = self.global.proxy.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(crate::proxy_check::run(&config));
+        });
+        self.proxy_check_rx = Some(rx);
+        self.proxy_check_lines = vec!["[*] Checking proxy...".to_string()];
+    }
+
+    fn poll_proxy_check(&mut self) {
+        let Some(rx) = self.proxy_check_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(report) => {
+                for line in &report.lines {
+                    self.log(line.clone());
+                }
+                if !report.ok {
+                    self.log("[!] Proxy check failed, see the Proxy tab for details");
+                }
+                self.proxy_check_lines = report.lines;
+                self.proxy_check_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.proxy_check_lines = vec!["[!] proxy check stopped unexpectedly".to_string()];
+                self.proxy_check_rx = None;
+            }
+        }
+    }
+
     fn proxy_tab(&mut self, ui: &mut egui::Ui) {
+        self.poll_proxy_check();
         ui.checkbox(&mut self.global.proxy.enabled, "Use proxy for downloads");
         ui.add_space(8.0);
         egui::Grid::new("proxy")
@@ -2235,6 +2353,32 @@ impl LauncherApp {
                 );
                 ui.end_row();
             });
+
+        ui.add_space(12.0);
+        let checking = self.proxy_check_rx.is_some();
+        let mut start_check = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!checking, egui::Button::new("Check Proxy"))
+                .clicked()
+            {
+                start_check = true;
+            }
+            if checking {
+                ui.spinner();
+                ui.weak("Checking...");
+                ui.ctx().request_repaint_after(Duration::from_millis(150));
+            }
+        });
+        if start_check {
+            self.start_proxy_check();
+        }
+        if !self.proxy_check_lines.is_empty() {
+            ui.add_space(6.0);
+            for line in &self.proxy_check_lines {
+                ui.label(line.as_str());
+            }
+        }
     }
 
     fn steam_tab(&mut self, ui: &mut egui::Ui) {
@@ -2338,7 +2482,7 @@ impl LauncherApp {
             ui.checkbox(&mut self.log_filter.show_warn, "Warnings");
             ui.checkbox(&mut self.log_filter.show_error, "Errors");
             ui.add_space(12.0);
-            egui::ComboBox::from_id_source("log_sort")
+            egui::ComboBox::from_id_salt("log_sort")
                 .selected_text(self.log_filter.sort.label())
                 .show_ui(ui, |ui| {
                     for option in [LogSort::OldestFirst, LogSort::NewestFirst, LogSort::ErrorsFirst] {
@@ -2585,6 +2729,7 @@ impl eframe::App for LauncherApp {
         self.poll_job(ctx);
         self.poll_processes(ctx);
         self.poll_launches(ctx);
+        self.poll_background(ctx);
         let physical_height = ctx.screen_rect().height() * ctx.pixels_per_point();
         let target_zoom = (physical_height / 1080.0).clamp(0.8, 1.5);
         if (ctx.zoom_factor() - target_zoom).abs() > 0.02 {
@@ -2624,6 +2769,98 @@ impl eframe::App for LauncherApp {
 
         self.create_window(ctx);
         self.delete_window(ctx);
+    }
+}
+
+struct SyncOutcome {
+    apply: bool,
+    checked_text: String,
+    result: Option<Result<Vec<String>, String>>,
+    logs: Vec<String>,
+}
+
+struct RevertOutcome {
+    logs: Vec<String>,
+    result: Option<Result<PathBuf, String>>,
+}
+
+fn mo2_process_lines() -> Vec<String> {
+    mo2_manage::mo2_processes()
+        .into_iter()
+        .map(|process| format!("  [mo2] running: {process}"))
+        .collect()
+}
+
+fn execute_sync(
+    apply: bool,
+    text: String,
+    host_log: String,
+    checked: Option<String>,
+    stand: PathBuf,
+    modlist: PathBuf,
+) -> SyncOutcome {
+    let mut logs = Vec::new();
+    if apply {
+        if mo2_manage::mo2_running() {
+            logs.push("[!] Mod Organizer 2 is running, close it before syncing".to_string());
+            logs.extend(mo2_process_lines());
+            return SyncOutcome {
+                apply,
+                checked_text: text,
+                result: None,
+                logs,
+            };
+        }
+        if checked.as_deref() != Some(text.as_str()) {
+            logs.push("[!] press Check Sync first with this exact list, then Sync Now".to_string());
+            return SyncOutcome {
+                apply,
+                checked_text: text,
+                result: None,
+                logs,
+            };
+        }
+    }
+    let stand_root = stand.clone();
+    let installed = move |name: &str| stand_root.join("mods").join(name).is_dir();
+    let result = if apply {
+        mo2_sync::sync_now(&modlist, &text, &installed)
+    } else {
+        mo2_sync::check_sync(&modlist, &text, &installed).map(|mut lines| {
+            lines.extend(crate::coop_check::report(&stand, &modlist, &host_log));
+            lines
+        })
+    };
+    match &result {
+        Ok(lines) => logs.extend(lines.iter().cloned()),
+        Err(error) => logs.push(format!("[!] {error}")),
+    }
+    SyncOutcome {
+        apply,
+        checked_text: text,
+        result: Some(result),
+        logs,
+    }
+}
+
+fn execute_revert(modlist: PathBuf) -> RevertOutcome {
+    if mo2_manage::mo2_running() {
+        let mut logs =
+            vec!["[!] Mod Organizer 2 is running, close it before restoring your list".to_string()];
+        logs.extend(mo2_process_lines());
+        return RevertOutcome { logs, result: None };
+    }
+    let result = mo2_sync::revert(&modlist);
+    let logs = match &result {
+        Ok(backup) => vec![format!(
+            "[+] Your list was restored from {} (that backup is now marked .restored)",
+            backup.display()
+        )],
+        Err(error) => vec![format!("[!] {error}")],
+    };
+    RevertOutcome {
+        logs,
+        result: Some(result),
     }
 }
 
@@ -3722,7 +3959,7 @@ fn instance_card(ui: &mut egui::Ui, name: &str, kind: &str, selected: bool) -> e
 
     let painter = ui.painter();
     painter.rect_filled(rect, 12.0, fill);
-    painter.rect_stroke(rect, 12.0, Stroke::new(if selected { 2.0 } else { 1.0 }, edge));
+    painter.rect_stroke(rect, 12.0_f32, Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, edge));
 
     let strip = egui::Rect::from_min_size(
         rect.min + egui::vec2(18.0, 0.0),

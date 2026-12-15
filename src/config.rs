@@ -196,14 +196,6 @@ pub enum PresentMode {
 }
 
 impl PresentMode {
-    pub fn mesa_value(&self) -> &'static str {
-        match self {
-            PresentMode::Mailbox => "mailbox",
-            PresentMode::Immediate => "immediate",
-            PresentMode::Fifo => "fifo",
-            PresentMode::RelaxedFifo => "relaxed",
-        }
-    }
 }
 
 impl Default for PresentMode {
@@ -264,12 +256,6 @@ impl Default for CloseAction {
 }
 
 impl CloseAction {
-    pub fn label(&self) -> &'static str {
-        match self {
-            CloseAction::Exit => "Exit",
-            CloseAction::MinimizeToTray => "Minimize to tray",
-        }
-    }
 
 }
 
@@ -462,6 +448,18 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    #[cfg(test)]
+    pub fn as_template(&self, instance_id: &str) -> Self {
+        let mut template = self.clone();
+        template.anomaly_path = None;
+        template.gamma_path = None;
+        template.usvfs_final_path = None;
+        template.runner.mo2_executable = None;
+        template.runner.launcher_executable = None;
+        template.runner.game_executable = None;
+        template.runner.wine_prefix = Some(crate::instances::default_prefix_for(instance_id));
+        template
+    }
     pub fn config_path() -> Result<PathBuf> {
         crate::instances::active_config_path()
     }
@@ -481,27 +479,7 @@ impl AppConfig {
         Ok(config)
     }
 
-    pub fn as_template(&self, instance_id: &str) -> Self {
-        let mut template = self.clone();
-        template.anomaly_path = None;
-        template.gamma_path = None;
-        template.usvfs_final_path = None;
-        template.runner.mo2_executable = None;
-        template.runner.launcher_executable = None;
-        template.runner.game_executable = None;
-        template.runner.wine_prefix = Some(crate::instances::default_prefix_for(instance_id));
-        template
-    }
 
-    pub fn save(&self) -> Result<()> {
-        let path = Self::config_path()?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let data = toml::to_string_pretty(self).context("failed to serialize config.toml")?;
-        std::fs::write(path, data)?;
-        Ok(())
-    }
 
     pub fn expanded_gamma_dir(&self) -> Option<PathBuf> {
         self.gamma_path.as_deref().map(expand_path)

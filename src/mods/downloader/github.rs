@@ -191,8 +191,6 @@ impl GithubDownloader {
             run_git(&["remote", "add", &user, &remote_url], Some(&archive), None)?;
         }
 
-        let label = format!("Fetching remote {user} from {project}");
-        reporter.task_started(self.inner.url(), &label);
         let result = run_git(&["fetch", &user], Some(&archive), Some(reporter));
         reporter.task_finished(
             self.inner.url(),

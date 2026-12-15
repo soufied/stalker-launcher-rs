@@ -1,5 +1,5 @@
 use crate::error::{LauncherError, Result};
-use crate::mods::downloader::base::{request_with_failover, DefaultDownloader};
+use crate::mods::downloader::base::{external_tools, request_with_failover, DefaultDownloader};
 use crate::report::Reporter;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -32,9 +32,25 @@ impl ModDbDownloader {
         self.inner.extract(to)
     }
 
-    async fn parse_metadata(url: &str, reporter: &Reporter) -> Result<HashMap<String, String>> {
-        let response = request_with_failover(url, None, true, reporter).await?;
+    async fn fetch_page(url: &str, check_status: bool, reporter: &Reporter) -> Result<(String, String)> {
+        for tool in external_tools() {
+            let target = url.to_string();
+            let runner = tool.clone();
+            match tokio::task::spawn_blocking(move || runner.fetch_page(&target)).await {
+                Ok(Ok(page)) => return Ok(page),
+                Ok(Err(error)) => reporter.warn(format!("[!] {} could not fetch {url}: {error}", tool.label())),
+                Err(error) => reporter.warn(format!("[!] {} could not fetch {url}: {error}", tool.label())),
+            }
+        }
+
+        let response = request_with_failover(url, None, check_status, reporter).await?;
+        let final_url = response.url().to_string();
         let text = response.text().await?;
+        Ok((text, final_url))
+    }
+
+    async fn parse_metadata(url: &str, reporter: &Reporter) -> Result<HashMap<String, String>> {
+        let (text, _) = Self::fetch_page(url, true, reporter).await?;
 
         let document = Html::parse_document(&text);
         let row_sel = Selector::parse("div.row.clear").unwrap();
@@ -75,8 +91,7 @@ impl ModDbDownloader {
 
     async fn get_download_url(url: &str, reporter: &Reporter) -> Result<String> {
         let id = url.rsplit('/').next().unwrap_or_default().to_string();
-        let response = request_with_failover(url, None, false, reporter).await?;
-        let text = response.text().await?;
+        let (text, _) = Self::fetch_page(url, false, reporter).await?;
 
         let pattern = format!(r#"/downloads/mirror/{}/[^"]*"#, regex::escape(&id));
         let re = Regex::new(&pattern).map_err(|e| LauncherError::ModDbParse {
@@ -89,8 +104,8 @@ impl ModDbDownloader {
         })?;
 
         let mirror_url = format!("https://www.moddb.com{}", m.as_str());
-        let response = request_with_failover(&mirror_url, None, false, reporter).await?;
-        Ok(response.url().to_string())
+        let (_, final_url) = Self::fetch_page(&mirror_url, false, reporter).await?;
+        Ok(final_url)
     }
 
     async fn set_vars_from_metadata(

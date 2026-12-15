@@ -15,12 +15,6 @@ impl BindTable {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-    }
 
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
         let value = value.into();
@@ -77,9 +71,6 @@ impl UserLtx {
         }
     }
 
-    pub fn bind(&mut self) -> &mut BindTable {
-        self.bind_table("bind")
-    }
 
     pub fn load(&mut self, file: PathBuf) -> Result<()> {
         let text = std::fs::read_to_string(&file)?;

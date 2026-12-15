@@ -32,7 +32,6 @@ pub struct CommandArgs {
     pub update_cache: bool,
     pub remove_unused: bool,
     pub force_recheck: bool,
-    pub final_path: Option<PathBuf>,
 }
 
 impl CommandArgs {
@@ -63,7 +62,6 @@ impl CommandArgs {
             update_cache: config.update_download_cache,
             remove_unused: config.purge_unused_downloads,
             force_recheck: config.force_recheck,
-            final_path: config.usvfs_final_path.as_deref().map(expand_path),
         }
     }
 

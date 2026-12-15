@@ -1,6 +1,5 @@
 use crate::error::Result;
 use crate::runner::{JobControl, JobHandle};
-use chrono::{DateTime, Local};
 use std::sync::mpsc::Sender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -14,7 +13,6 @@ pub enum LogLevel {
 pub struct LogEntry {
     pub level: LogLevel,
     pub message: String,
-    pub timestamp: DateTime<Local>,
 }
 
 #[derive(Debug, Clone)]
@@ -30,10 +28,6 @@ pub struct DownloadProgress {
 pub enum TaskEvent {
     Log(LogEntry),
     Progress(DownloadProgress),
-    TaskStarted {
-        id: String,
-        label: String,
-    },
     TaskFinished {
         id: String,
         error: Option<String>,
@@ -43,10 +37,6 @@ pub enum TaskEvent {
         total: usize,
         label: String,
     },
-    JobFinished {
-        success: bool,
-    },
-    ProcessStateChanged(Option<String>),
 }
 
 #[derive(Clone)]
@@ -83,7 +73,6 @@ impl Reporter {
         let entry = LogEntry {
             level,
             message: message.into(),
-            timestamp: Local::now(),
         };
         let _ = self.tx.send(TaskEvent::Log(entry));
     }
@@ -121,12 +110,6 @@ impl Reporter {
         }));
     }
 
-    pub fn task_started(&self, id: &str, label: &str) {
-        let _ = self.tx.send(TaskEvent::TaskStarted {
-            id: id.to_string(),
-            label: label.to_string(),
-        });
-    }
 
     pub fn task_finished(&self, id: &str, error: Option<String>) {
         let _ = self.tx.send(TaskEvent::TaskFinished {
@@ -143,9 +126,6 @@ impl Reporter {
         });
     }
 
-    pub fn process_state_changed(&self, label: Option<String>) {
-        let _ = self.tx.send(TaskEvent::ProcessStateChanged(label));
-    }
 }
 
 pub fn human_bytes(value: u64) -> String {

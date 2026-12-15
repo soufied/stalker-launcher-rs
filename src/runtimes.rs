@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
+#[cfg(not(windows))]
 pub const RUNTIME_VERBS: [&str; 5] = [
     "vcrun2022",
     "d3dcompiler_47",
@@ -56,6 +57,7 @@ pub const RUNTIME_FILES: [RuntimeFile; 8] = [
     },
 ];
 
+#[cfg(not(windows))]
 pub const NATIVE_RUNTIME_OVERRIDES: &str =
     "concrt140=n,b;msvcp140=n,b;vcruntime140=n,b;vcruntime140_1=n,b";
 
@@ -75,10 +77,12 @@ pub fn wine_binary(proton: &Path) -> Option<PathBuf> {
     .find(|path| path.is_file())
 }
 
+#[cfg(not(windows))]
 fn override_key(entry: &str) -> &str {
     entry.split('=').next().unwrap_or(entry).trim()
 }
 
+#[cfg(not(windows))]
 pub fn merge_required_overrides(current: &str) -> String {
     let mut entries: Vec<String> = current
         .split(';')

@@ -1,12 +1,15 @@
 
 
+#[cfg(not(windows))]
 use crate::runner::Waker;
 use std::collections::{HashMap};
+#[cfg(not(windows))]
 use std::fs;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(not(windows))]
 pub const GAME_NEEDLES: [&str; 6] = [
     "xrengine",
     "anomalydx",
@@ -15,8 +18,11 @@ pub const GAME_NEEDLES: [&str; 6] = [
     "xrplay",
     "reshade",
 ];
+#[cfg(not(windows))]
 pub const MO2_NEEDLES: [&str; 2] = ["modorganizer", "usvfs_proxy"];
+#[cfg(not(windows))]
 pub const RUNNER_NEEDLES: [&str; 3] = ["umu-run", "wineserver", "winedevice"];
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProcessCategory {
     Game,
@@ -24,6 +30,7 @@ pub enum ProcessCategory {
     RunnerWrapper,
 }
 
+#[cfg(not(windows))]
 impl ProcessCategory {
     pub fn label(&self) -> &'static str {
         match self {
@@ -61,6 +68,7 @@ impl ProcessCategory {
     }
 }
 
+#[cfg(not(windows))]
 #[derive(Debug, Clone)]
 pub struct AdoptedProcess {
     pub pid: u32,
@@ -70,14 +78,17 @@ pub struct AdoptedProcess {
     pub memory_bytes: Option<u64>,
 }
 
+#[cfg(not(windows))]
 #[derive(Debug, Default)]
 pub struct ProcessRegistry {
     processes: Mutex<HashMap<u32, AdoptedProcess>>,
     steam_running: AtomicBool,
 }
 
+#[cfg(not(windows))]
 pub type SharedProcessRegistry = Arc<ProcessRegistry>;
 
+#[cfg(not(windows))]
 impl ProcessRegistry {
     fn guard(&self) -> MutexGuard<'_, HashMap<u32, AdoptedProcess>> {
         match self.processes.lock() {
@@ -133,6 +144,7 @@ fn process_stat_fields(pid: u32) -> Option<(u32, u64)> {
     Some((pgrp, starttime))
 }
 
+#[cfg(not(windows))]
 #[cfg(not(target_os = "linux"))]
 fn process_stat_fields(_pid: u32) -> Option<(u32, u64)> {
     None
@@ -150,6 +162,7 @@ fn process_memory_bytes(pid: u32) -> Option<u64> {
     None
 }
 
+#[cfg(not(windows))]
 #[cfg(not(target_os = "linux"))]
 fn process_memory_bytes(_pid: u32) -> Option<u64> {
     None
